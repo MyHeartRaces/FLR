@@ -2,10 +2,12 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 from test_latest_sing_box import official_pin
@@ -26,8 +28,9 @@ NOW = '2026-11-18T03:00:00Z'
 BINARY = b'ARM64-SING-BOX-FIXTURE' * 8
 
 
-def manifest(binary=BINARY, tag='engines-20261118-7'):
-    entry = channel.engine_entry('sing-box', version=VERSION, package_version='1.14.4.1', binary=binary,
+def manifest(binary=BINARY, tag='engines-20261118-7', revision=1):
+    entry = channel.engine_entry('sing-box', version=f'1.14.4-flr-random-sni.{revision}',
+                                 package_version=f'1.14.4.{revision}', binary=binary,
                                  repo=REPO, tag=tag, capabilities=CAPS, contract_sha256=CONTRACT)
     return channel.build_manifest({'sing-box': entry}, source_commit=COMMIT, generated_at=NOW, published_at=NOW)
 
@@ -171,10 +174,15 @@ class SameEngines(unittest.TestCase):
         self.assertTrue(channel.same_engines(current, manifest()))
 
     def test_changed_binary_or_engine_set_is_different(self):
-        self.assertFalse(channel.same_engines(manifest(BINARY + b'x'), manifest()))
+        self.assertFalse(channel.same_engines(manifest(revision=9), manifest(BINARY + b'x', revision=1001027004)))
         empty = manifest()
         empty['engines'] = {}
         self.assertFalse(channel.same_engines(empty, manifest()))
+
+    def test_publisher_refuses_an_older_compiler_build(self):
+        current = manifest(revision=1001027010)
+        with self.assertRaisesRegex(ValueError, 'older than'):
+            channel.same_engines(current, manifest(BINARY + b'x', revision=1001027009))
 
     def test_malformed_current_is_different_but_bad_candidate_is_an_error(self):
         for bad in [None, {}, [], {'engines': {'sing-box': {'sha256': hashlib.sha256(BINARY).hexdigest()}}}]:
@@ -187,12 +195,16 @@ class SameEngines(unittest.TestCase):
             root = Path(temp)
             (root / 'cand.json').write_text(json.dumps(manifest()))
             (root / 'cur.json').write_text(json.dumps(manifest(tag='engines-20261111-3')))
-            (root / 'other.json').write_text(json.dumps(manifest(BINARY + b'y')))
+            (root / 'other.json').write_text(json.dumps(manifest(BINARY + b'y', revision=2)))
+            (root / 'conflict.json').write_text(json.dumps(manifest(BINARY + b'y')))
 
             def run(*args):
                 return subprocess.run([sys.executable, '-I', str(SCRIPT), *args], capture_output=True, text=True)
             self.assertEqual(run('same', '--candidate', str(root / 'cand.json'), '--current', str(root / 'cur.json')).stdout.strip(), 'true')
-            self.assertEqual(run('same', '--candidate', str(root / 'cand.json'), '--current', str(root / 'other.json')).stdout.strip(), 'false')
+            self.assertEqual(run('same', '--candidate', str(root / 'other.json'), '--current', str(root / 'cur.json')).stdout.strip(), 'false')
+            conflict = run('same', '--candidate', str(root / 'cand.json'), '--current', str(root / 'conflict.json'))
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn('different digests', conflict.stderr)
             self.assertEqual(run('same', '--candidate', str(root / 'cand.json'), '--current', str(root / 'missing.json')).stdout.strip(), 'false')
             self.assertEqual(run('same', '--candidate', str(root / 'cand.json')).stdout.strip(), 'false')
             self.assertNotEqual(run('same', '--candidate', str(root / 'missing.json')).returncode, 0)
@@ -280,6 +292,48 @@ class BuildCommand(unittest.TestCase):
 
 
 class WorkflowGuards(unittest.TestCase):
+    def test_compare_step_emits_a_publish_decision_only_after_success(self):
+        workflow = (PROJECT / '.github/workflows/engine-channel.yml').read_text()
+        block = workflow.split('        id: compare\n        run: |\n', 1)[1].split('\n      - name:', 1)[0]
+        compare = textwrap.dedent(block)
+        fake_gh = r'''
+gh() {
+    if [ -f published.json ]; then
+        cp published.json current/channel.json
+    else
+        printf '%s\n' 'release not found' >&2
+        return 1
+    fi
+}
+'''
+        for label, published, candidate, decision in (
+            ('first publish', None, manifest(), 'false'),
+            ('unchanged', manifest(), manifest(), 'true'),
+            ('compiler upgrade', manifest(), manifest(BINARY + b'new', revision=1001027004), 'false'),
+            ('older build', manifest(revision=1001027005), manifest(), None),
+            ('conflicting hash', manifest(), manifest(BINARY + b'changed'), None),
+            ('malformed published JSON', '{', manifest(), None),
+            ('invalid published manifest', {}, manifest(), None),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'ci').mkdir()
+                (root / 'ci/engine_channel.py').write_bytes(SCRIPT.read_bytes())
+                (root / 'payload').mkdir()
+                (root / 'payload/channel.json').write_text(json.dumps(candidate))
+                if published is not None:
+                    (root / 'published.json').write_text(published if isinstance(published, str) else json.dumps(published))
+                output = root / 'outputs'
+                env = {**os.environ, 'GITHUB_OUTPUT': str(output), 'GITHUB_REPOSITORY': REPO}
+                result = subprocess.run(['bash', '-c', fake_gh + compare], cwd=root,
+                                        env=env, capture_output=True, text=True)
+                if decision is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), f'same={decision}\n')
+
     def test_workflow_uses_only_commit_pinned_actions_and_guards_the_signing_key(self):
         text = (PROJECT / '.github/workflows/engine-channel.yml').read_text()
         import re
@@ -309,7 +363,8 @@ class WorkflowGuards(unittest.TestCase):
         self.assertIn('needs: build', publish)
         self.assertNotIn('go build', publish)
         self.assertIn('engine_channel.py same', publish)
-        self.assertIn('steps.compare.outputs.same != \'true\'', publish)
+        self.assertIn('steps.compare.outputs.same == \'false\'', publish)
+        self.assertNotIn('steps.compare.outputs.same != \'true\'', publish)
         self.assertIn('api-url', publish)
         self.assertIn('application/octet-stream', text)
 

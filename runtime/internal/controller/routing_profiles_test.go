@@ -281,6 +281,8 @@ func TestInterruptedTunnelRestorePreservesBothOverlays(t *testing.T) {
 			}
 			tunnel := c.routingProfile(policy.ModeTunnel)
 			writeRoutingPolicy(t, tunnel.overlayBackupDir(), "synthetic-backup", imageRulesets)
+			older := tunnel.overlayBackupDir() + ".old"
+			writeRoutingPolicy(t, older, "synthetic-older-backup", imageRulesets)
 			if err := tunnel.recordPolicySource("pending"); err != nil {
 				t.Fatal(err)
 			}
@@ -312,9 +314,132 @@ func TestInterruptedTunnelRestorePreservesBothOverlays(t *testing.T) {
 			if exists(swap) {
 				t.Fatal("the parked overlay was not recovered")
 			}
+			if !exists(older) {
+				t.Fatal("the older import backup displaced the recovered restore backup")
+			}
 			mustRouting(t, restarted, "routing-restore-backup", map[string]any{"profile": "tunnel", "accepted": true})
 			if tunnel.policySource() != "overlay" {
 				t.Fatal("explicit restore did not complete the pending operation")
+			}
+		})
+	}
+}
+
+func TestParkedTunnelBackupRecoversWithoutChangingActivePolicy(t *testing.T) {
+	for _, source := range []string{"overlay", "pending"} {
+		t.Run(source, func(t *testing.T) {
+			c := routingAdmin(t)
+			if err := c.prepareRoutingProfiles(); err != nil {
+				t.Fatal(err)
+			}
+			tunnel := c.routingProfile(policy.ModeTunnel)
+			writeRoutingPolicy(t, tunnel.overlayDir(), "active", imageRulesets)
+			writeRoutingPolicy(t, tunnel.overlayBackupDir(), "older", overlayRulesets(1))
+			if err := tunnel.recordPolicySource(source); err != nil {
+				t.Fatal(err)
+			}
+			parked := tunnel.overlayBackupDir() + ".old"
+			if err := os.Rename(tunnel.overlayBackupDir(), parked); err != nil {
+				t.Fatal(err)
+			}
+
+			restarted := New(c.settings)
+			restarted.stateDir = c.stateDir
+			if err := restarted.prepareRoutingProfiles(); err != nil {
+				t.Fatal(err)
+			}
+			if !exists(tunnel.overlayBackupDir()) || exists(parked) {
+				t.Fatal("parked backup was not recovered on startup")
+			}
+			if tunnel.policySource() != source {
+				t.Fatal("recovering a backup changed the active policy source")
+			}
+			want := policy.Direct
+			if source == "pending" {
+				want = policy.General
+			}
+			if view := restarted.viewForMode(policy.ModeTunnel); view.ClassifyDomain("example.com") != want || view.ClassifyDomain("router.lan") != policy.Local {
+				t.Fatal("recovering a backup changed the active policy or pending fallback")
+			}
+
+			mustRouting(t, restarted, "routing-restore-backup", map[string]any{"profile": "tunnel", "accepted": true})
+			restored, err := policy.Load(tunnel.overlayDir())
+			if err != nil || !restored.IsRequiredVPN("example.com") {
+				t.Fatalf("restoring did not activate the older backup: %v", err)
+			}
+		})
+	}
+}
+
+func TestOfflineTunnelRestoreRecoversParkedBackup(t *testing.T) {
+	c := routingAdmin(t)
+	if err := c.prepareRoutingProfiles(); err != nil {
+		t.Fatal(err)
+	}
+	tunnel := c.routingProfile(policy.ModeTunnel)
+	writeRoutingPolicy(t, tunnel.overlayBackupDir()+".old", "older", overlayRulesets(1))
+	mustRouting(t, c, "routing-restore-backup", map[string]any{"profile": "tunnel", "accepted": true})
+	restored, err := policy.Load(tunnel.overlayDir())
+	if err != nil || !restored.IsRequiredVPN("example.com") {
+		t.Fatalf("offline restore did not recover the parked backup: %v", err)
+	}
+}
+
+func TestParkedTunnelBackupDoesNotDisplaceNewerBackup(t *testing.T) {
+	c := routingAdmin(t)
+	if err := c.prepareRoutingProfiles(); err != nil {
+		t.Fatal(err)
+	}
+	tunnel := c.routingProfile(policy.ModeTunnel)
+	writeRoutingPolicy(t, tunnel.overlayBackupDir(), "newer", imageRulesets)
+	writeRoutingPolicy(t, tunnel.overlayBackupDir()+".old", "older", overlayRulesets(1))
+	mustRouting(t, c, "routing-restore-backup", map[string]any{"profile": "tunnel", "accepted": true})
+	restored, err := policy.Load(tunnel.overlayDir())
+	if err != nil || restored.IsRequiredVPN("example.com") {
+		t.Fatalf("restore selected the parked older backup instead of the newer one: %v", err)
+	}
+}
+
+func TestInvalidParkedTunnelBackupDoesNotBlockRoutingWrites(t *testing.T) {
+	for _, kind := range []string{"invalid policy", "symlink root", "symlink ruleset"} {
+		t.Run(kind, func(t *testing.T) {
+			c := routingAdmin(t)
+			if err := c.prepareRoutingProfiles(); err != nil {
+				t.Fatal(err)
+			}
+			tunnel := c.routingProfile(policy.ModeTunnel)
+			parked := tunnel.overlayBackupDir() + ".old"
+			valid := filepath.Join(c.stateDir, "unrelated-policy")
+			writeRoutingPolicy(t, valid, "valid", imageRulesets)
+			if kind == "symlink root" {
+				if err := os.Symlink(valid, parked); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeRoutingPolicy(t, parked, "older", imageRulesets)
+				if kind == "invalid policy" {
+					if err := os.WriteFile(filepath.Join(parked, "policy.json"), []byte("{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					name := filepath.Join("rulesets", "local-domains.json")
+					if err := os.Remove(filepath.Join(parked, name)); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(filepath.Join(valid, name), filepath.Join(parked, name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			rules := mustRouting(t, c, "routing-rules", map[string]any{"profile": "tunnel"})
+			mustRouting(t, c, "routing-rule-add", map[string]any{
+				"profile":  "tunnel",
+				"revision": rules["revision"],
+				"rule":     map[string]any{"value": "rule.example.com", "mode": "vpn", "enabled": true},
+			})
+			if exists(tunnel.overlayBackupDir()) || !exists(parked) {
+				t.Fatal("unsafe parked backup was promoted or removed")
 			}
 		})
 	}

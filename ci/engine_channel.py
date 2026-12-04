@@ -36,6 +36,7 @@ TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 TAG = re.compile(r'engines-[0-9]{8}-[0-9]{1,10}')
 REPO = re.compile(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}')
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]{1,64})?')
+FLR_BUILD_VERSION = re.compile(r'([0-9]+)\.([0-9]+)\.([0-9]+)-flr-random-sni\.([1-9][0-9]{0,11})')
 PACKAGE_VERSION = re.compile(r'[0-9]+(?:\.[0-9]+){1,5}')
 CONTROLLER = re.compile(r'[0-9]+\.[0-9]+')
 CAPABILITY = re.compile(r'[a-z0-9][a-z0-9._-]{0,127}')
@@ -185,19 +186,33 @@ def with_api_url(manifest, engine, asset_id):
     return value
 
 
+def _flr_build_order(version):
+    match = FLR_BUILD_VERSION.fullmatch(version)
+    return tuple(map(int, match.groups())) if match else None
+
+
 def same_engines(current, candidate):
     """True when the published channel already offers exactly the candidate binaries.
 
     Only the engine set and sha256 values count, so timestamps and URLs never
-    force a new release (and never reset the routers' soak period). Anything
-    malformed in `current` means "not the same".
+    force a new release or reset the routers' soak period. A changed binary
+    needs a new version so the router will evaluate it.
     """
     try:
         validate_manifest(current)
     except ValueError:
         return False
     validate_manifest(candidate)
-    return {n: e['sha256'] for n, e in current['engines'].items()} == {n: e['sha256'] for n, e in candidate['engines'].items()}
+    before, after = current['engines'], candidate['engines']
+    for name in before.keys() & after.keys():
+        previous, entry = before[name], after[name]
+        if previous['version'] == entry['version'] and previous['sha256'] != entry['sha256']:
+            raise ValueError(name + ': different digests share the same build version; advance the recipe revision')
+        previous_order = _flr_build_order(previous['version'])
+        candidate_order = _flr_build_order(entry['version'])
+        if previous_order is not None and candidate_order is not None and candidate_order < previous_order:
+            raise ValueError(name + ': candidate build is older than the published build')
+    return {n: e['sha256'] for n, e in before.items()} == {n: e['sha256'] for n, e in after.items()}
 
 
 def _read_json(path):

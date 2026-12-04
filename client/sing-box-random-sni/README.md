@@ -45,6 +45,10 @@ image. Neither component is installed automatically.
 - An existing stable Go toolchain that satisfies the selected release's
   `go.mod` and an existing module cache with its dependencies.
 
+Current selections carry the FLR recipe revision. The offline build derives
+its version suffix from that revision and the compiler it actually uses.
+Historical selections keep their original version label for local replay.
+
 `build.py` checks the archive SHA-256, applies the patch at its checked
 anchors and verifies the recorded tree digests. It verifies the patched tree,
 `go.mod`, `go.sum`, and the linked module ZIPs and extracted cache files.

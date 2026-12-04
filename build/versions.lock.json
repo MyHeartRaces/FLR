@@ -29,6 +29,7 @@
     "luci_version": "3.1.1"
   },
   "sing_box": {
+    "recipe_revision": 1,
     "version": "1.14.4-flr-random-sni.1",
     "package_version": "1.14.4.1",
     "upstream_version": "1.14.4",

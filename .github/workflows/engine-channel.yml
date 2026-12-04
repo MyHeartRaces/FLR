@@ -110,22 +110,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p current
+          args=(--candidate payload/channel.json)
           if gh release download engines-stable --repo "$GITHUB_REPOSITORY" -p channel.json -D current 2> current/err.txt; then
-            :
+            python3 ci/engine_channel.py verify --manifest current/channel.json >/dev/null
+            args+=(--current current/channel.json)
           elif grep -Eqi 'release not found|no assets match' current/err.txt; then
             echo "no published channel yet (first run)"
           else
             cat current/err.txt >&2
             exit 1
           fi
-          args=(--candidate payload/channel.json)
-          [ -f current/channel.json ] && args+=(--current current/channel.json)
-          echo "same=$(python3 ci/engine_channel.py same "${args[@]}")" >> "$GITHUB_OUTPUT"
+          same=$(python3 ci/engine_channel.py same "${args[@]}")
+          printf 'same=%s\n' "$same" >> "$GITHUB_OUTPUT"
       - name: Nothing changed
         if: steps.compare.outputs.same == 'true'
         run: echo "engine sha256 values equal the published channel; not publishing"
       - name: Create immutable dated release with the binary
-        if: steps.compare.outputs.same != 'true'
+        if: steps.compare.outputs.same == 'false'
         run: |
           set -euo pipefail
           tag="$(python3 -c 'import json;print(json.load(open("payload/channel.json"))["engines"]["sing-box"]["url"].split("/")[-2])')"
@@ -138,7 +139,7 @@ jobs:
             --title "Router engines $tag" --latest=false \
             --notes "FLR router engine channel build from commit $GITHUB_SHA. Immutable; the on-device updater reads channel.json from the engines-stable release."
       - name: Record the REST asset URL (private repositories)
-        if: steps.compare.outputs.same != 'true'
+        if: steps.compare.outputs.same == 'false'
         run: |
           set -euo pipefail
           asset="$(python3 -c 'import json;print(json.load(open("payload/channel.json"))["engines"]["sing-box"]["asset"])')"
@@ -147,7 +148,7 @@ jobs:
           python3 ci/engine_channel.py verify --manifest payload/channel.json --repo "$GITHUB_REPOSITORY" \
             --binary "sing-box=payload/$asset"
       - name: Detect optional signing key
-        if: steps.compare.outputs.same != 'true'
+        if: steps.compare.outputs.same == 'false'
         id: key
         env:
           FLR_CHANNEL_SIGNING_KEY: ${{ secrets.FLR_CHANNEL_SIGNING_KEY }}
@@ -158,7 +159,7 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Sign channel manifest (Ed25519, detached)
-        if: steps.compare.outputs.same != 'true' && steps.key.outputs.present == 'true'
+        if: steps.compare.outputs.same == 'false' && steps.key.outputs.present == 'true'
         env:
           FLR_CHANNEL_SIGNING_KEY: ${{ secrets.FLR_CHANNEL_SIGNING_KEY }}
         run: |
@@ -175,7 +176,7 @@ jobs:
           openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -in payload/channel.json -sigfile "$raw"
           base64 -w0 "$raw" > payload/channel.json.sig
       - name: Publish manifest to the dated release and the rolling stable pointer
-        if: steps.compare.outputs.same != 'true'
+        if: steps.compare.outputs.same == 'false'
         run: |
           set -euo pipefail
           cd payload

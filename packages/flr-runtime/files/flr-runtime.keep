@@ -85,6 +85,16 @@
 /etc/flr-runtime/routing-tunnel/policy.swap/rulesets/vpn-services.json
 /etc/flr-runtime/routing-tunnel/policy.swap/rulesets/roscom-direct-domains.json
 /etc/flr-runtime/routing-tunnel/policy.swap/rulesets/roscom-direct-ips.json
+# Older backup parked during a Tunnel policy import.
+/etc/flr-runtime/routing-tunnel/policy.backup.old/policy.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/local-domains.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/local-ips.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/vpn-required.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/direct-essential.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/game-platforms.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/vpn-services.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/roscom-direct-domains.json
+/etc/flr-runtime/routing-tunnel/policy.backup.old/rulesets/roscom-direct-ips.json
 # Optional local DNS filter of salted name hashes (none in the image;
 # runtime/internal/dns/filter.go).
 /etc/flr-runtime/dnsfilter

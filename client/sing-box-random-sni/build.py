@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 # Patch logic is shared with the CI firmware build (ci/sing_box_patch.py).
 sys.path.insert(0, str(HERE.parents[1] / 'ci'))
 import sing_box_patch  # noqa: E402
-from sing_box_source import load_selected_pin, manifest_digests, patch_source  # noqa: E402
+from sing_box_source import load_selected_pin, manifest_digests, patch_source, source_build_version  # noqa: E402
 
 COMMIT = 'c005f35300ce76427dc285481ec5695f5b179cd2'
 SOURCE_SHA = '1c4d2b3bf261a8d98e1b026be0bbcddbcb3f53bbca77eb15e8f25f7d4e602e59'
@@ -197,9 +197,13 @@ def main():
         env.pop('GOARCH', None)
         env.pop('GOEXPERIMENT', None)
         version = run(go, root, env, ['version'], timeout=10).strip()
-        if not re.fullmatch(r'go version go[0-9]+\.[0-9]+\.[0-9]+ [a-z0-9]+/[a-z0-9]+', version):
+        compiler = re.fullmatch(r'go version go([0-9]+\.[0-9]+\.[0-9]+) [a-z0-9]+/[a-z0-9]+', version)
+        if not compiler:
             raise ValueError('existing stable Go compiler required')
         receipt['go_version'] = version
+        if pin and 'recipe_revision' in pin:
+            receipt['custom_version'] = source_build_version(
+                pin['upstream_version'], pin['recipe_revision'], compiler[1])
         targets = []
         for target in args.targets.split(','):
             if target not in {'linux/arm64','linux/amd64','darwin/arm64','darwin/amd64'}:

@@ -122,6 +122,45 @@ func (r routingProfile) recoverPolicySwap() error {
 	return privatefile.SyncDir(r.root())
 }
 
+// An interrupted import may have parked the previous backup without leaving
+// a newer backup. Return that backup to its usual slot without publishing any
+// routing change or clearing the pending source marker.
+func (r routingProfile) recoverOldPolicyBackup() error {
+	backup := r.overlayBackupDir()
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return err
+	}
+	old := backup + ".old"
+	info, err := os.Lstat(old)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("parked Tunnel backup must be a directory")
+	}
+	rulesets := filepath.Join(old, "rulesets")
+	if info, err := os.Lstat(rulesets); err != nil || !info.IsDir() {
+		return fmt.Errorf("parked Tunnel backup must contain a ruleset directory")
+	}
+	paths := []string{filepath.Join(old, "policy.json")}
+	for _, name := range policy.RulesetNames() {
+		paths = append(paths, filepath.Join(rulesets, name+".json"))
+	}
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > policy.MaxPolicyFileBytes {
+			return fmt.Errorf("parked Tunnel backup contains a missing or invalid policy file")
+		}
+	}
+	if _, err := policy.Load(old); err != nil {
+		return fmt.Errorf("parked Tunnel backup policy rejected")
+	}
+	if err := os.Rename(old, backup); err != nil {
+		return fmt.Errorf("cannot recover the parked Tunnel backup: %w", err)
+	}
+	return privatefile.SyncDir(r.root())
+}
+
 func (r routingProfile) excludedFromSeed(name string) bool {
 	return r.unseededTunnel() && !policy.ActiveInMode(name, policy.ModeTunnel)
 }
@@ -230,6 +269,9 @@ func (c *Controller) prepareRoutingProfiles() error {
 	tunnel := c.routingProfile(policy.ModeTunnel)
 	if err := tunnel.recoverPolicySwap(); err != nil {
 		return err
+	}
+	if err := tunnel.recoverOldPolicyBackup(); err != nil {
+		fmt.Fprintln(os.Stderr, "Tunnel routing:", err)
 	}
 	if c.tunnelPolicy == nil {
 		p, report, err := tunnel.loadRoutingPolicy()

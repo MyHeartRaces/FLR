@@ -12,10 +12,7 @@ from engine_releases import IntegrityError
 from buildlib import check_elf, check_sing_box_capabilities, check_sing_box_markers, check_sing_box_host_identity, go_build_info
 import sing_box_patch
 
-# The firmware engine is the audited FLR random-SNI build of upstream sing-box
-# 1.14.4: pinned upstream source plus the verified patch in
-# client/sing-box-random-sni. Never fall back to an unpatched engine: the router
-# controller refuses flr_random_sni_suffix profiles without the capability.
+# Historical inputs retained for replaying the audited 1.14.4 source build.
 UPSTREAM_VERSION='1.14.4'
 VERSION='1.14.4-flr-random-sni.1'
 # The binary version above is not a valid apk-tools v3 version, so the package
@@ -46,9 +43,23 @@ SELECTION_FORMAT = 'flr-sing-box-selection-v1'
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 
+def source_build_version(upstream, recipe_revision, go_version):
+    """Keep recipe and compiler upgrades ordered by the router's numeric suffix."""
+    number = r'(?:0|[1-9][0-9]{0,2})'
+    compiler = re.fullmatch(rf'({number})\.({number})\.({number})', go_version) if isinstance(go_version, str) else None
+    if not compiler or type(recipe_revision) is not int or not 1 <= recipe_revision <= 999:
+        raise ValueError('stable Go version or sing-box recipe revision rejected')
+    if not isinstance(upstream, str) or not re.fullmatch(STABLE_VERSION, upstream):
+        raise ValueError('stable sing-box upstream version rejected')
+    # Each Go component occupies three digits. The leading recipe revision
+    # orders changes to patch/build inputs and keeps legacy short suffixes older.
+    go_number = ''.join(part.zfill(3) for part in compiler.groups())
+    return f'{upstream}-flr-random-sni.{recipe_revision}{go_number}'
+
+
 def package_version(version):
  """Map a binary version to its apk-tools v3 package version (digits and dots)."""
- match=re.fullmatch(r'([0-9]+\.[0-9]+\.[0-9]+)-flr-random-sni\.([1-9][0-9]{0,2})',version) if isinstance(version,str) else None
+ match=re.fullmatch(r'([0-9]+\.[0-9]+\.[0-9]+)-flr-random-sni\.([1-9][0-9]{0,11})',version) if isinstance(version,str) else None
  if not match:raise ValueError('sing-box version has no apk package version mapping')
  return match.group(1)+'.'+match.group(2)
 
@@ -56,8 +67,10 @@ def validate_pin(pin):
  if not isinstance(pin,dict):raise ValueError('source pin object required')
  if pin.get('packaging') == OFFICIAL_PACKAGING:
   upstream, commit, patch = pin.get('upstream_version', ''), pin.get('upstream_commit', ''), pin.get('patch')
+  version = (source_build_version(upstream, pin['recipe_revision'], pin.get('go_version'))
+             if 'recipe_revision' in pin else upstream + '-flr-random-sni.1')
   if (not re.fullmatch(STABLE_VERSION, upstream) or pin.get('upstream_tag') != 'v'+upstream
-      or pin.get('version') != upstream + '-flr-random-sni.1'
+      or pin.get('version') != version
       or pin.get('package_version') != package_version(pin.get('version'))
       or not re.fullmatch(HEX40,commit) or not re.fullmatch(HEX40,pin.get('upstream_tree',''))
       or pin.get('source_url') != source_url(commit) or not re.fullmatch(HEX64,pin.get('source_sha256',''))
@@ -127,6 +140,8 @@ def verify_official_tree(root, tree, tree_id):
 def prepare_latest_source(api, reference, go_version, workspace, project):
  """Verify the release bytes, then apply the local patch at its checked anchors."""
  identity, tree = resolve_latest_source(api)
+ revision = reference.get('recipe_revision')
+ version = source_build_version(identity['upstream_version'], revision, go_version)
  data = api.read(identity['source_url'], sing_box_patch.MAX_ARCHIVE)
  root = sing_box_patch.extract_source(data, identity['upstream_commit'], workspace)
  verify_official_tree(root, tree, identity['upstream_tree'])
@@ -135,9 +150,9 @@ def prepare_latest_source(api, reference, go_version, workspace, project):
  if patch['manifest_sha256'] != reference['patch']['manifest_sha256']:
   raise IntegrityError('checked-in sing-box patch manifest digest mismatch')
  evidence = sing_box_patch.apply_patch(root, patch, exact_inputs=False)
- version = identity['upstream_version'] + '-flr-random-sni.1'
  pin = {
   **identity, 'version':version, 'package_version':package_version(version),
+  'recipe_revision':revision,
   'asset_kind':'source-build', 'packaging':OFFICIAL_PACKAGING, 'source_sha256':digest(data),
   'go_version':go_version, 'tags':reference['tags'], 'capabilities':reference['capabilities'],
   'cgo_enabled':False, 'patch':{'directory':patch_directory, **{key:evidence[key] for key in
@@ -156,6 +171,8 @@ def load_selected_pin(reference, folder, source_commit=None):
      or (source_commit is not None and source_commit != selection['source_commit'])):
   raise ValueError('sing-box selection belongs to a different source snapshot')
  pin = validate_pin(selection.get('source_pin'))
+ if source_commit is not None and pin.get('recipe_revision') != reference.get('recipe_revision'):
+  raise ValueError('sing-box selection does not match the current build recipe revision')
  if (pin.get('packaging') != OFFICIAL_PACKAGING
      or pin['tags'] != reference.get('tags')
      or pin['capabilities'] != reference.get('capabilities')

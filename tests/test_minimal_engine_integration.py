@@ -112,9 +112,13 @@ class MinimalResolvedLock(release_tests.ResolvedLockPayloadGate):
 
     def test_latest_image_binds_firmware_engine_and_compiler_receipts(self):
         pin = official_pin()
+        pin['recipe_revision'] = 1
+        pin['version'] = source.source_build_version(pin['upstream_version'], 1, pin['go_version'])
+        pin['package_version'] = source.package_version(pin['version'])
         self.add_source_selection(pin)
         reference_path = self.root / 'build/versions.lock.json'
         reference = json.loads(reference_path.read_text())
+        reference['sing_box']['recipe_revision'] = pin['recipe_revision']
         reference['engine_policy'].update(openwrt_selection='official-current-stable',
                                           sing_box_selection='official-stable-patched-source')
         reference_path.write_text(json.dumps(reference))

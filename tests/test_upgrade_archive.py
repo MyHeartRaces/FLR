@@ -44,7 +44,8 @@ EXPECTED |= {
 }
 EXPECTED.add('routing-tunnel/policy.source')
 EXPECTED |= {
-    'routing-tunnel/policy.swap/' + name.removeprefix('policy/')
+    f'routing-tunnel/{parked}/' + name.removeprefix('policy/')
+    for parked in ('policy.swap', 'policy.backup.old')
     for name in EXPECTED if name.startswith('policy/')
 }
 
@@ -189,10 +190,13 @@ class ArchivePreflight(unittest.TestCase):
         self.entries[name] = b'{"format":"flr-custom-routing-rules","version":1,"rules":[]}'
         source = f'{tunnel}/policy.source'
         self.entries[source] = b'image\n'
+        parked = {'etc/flr-runtime/' + path for path in EXPECTED
+                  if path.startswith('routing-tunnel/policy.backup.old/')}
+        self.entries.update(dict.fromkeys(parked, b'{}'))
         self.write_archive()
         result = self.run_preflight()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue({name, source}.issubset(json.loads(result.stdout)['files']))
+        self.assertTrue(({name, source} | parked).issubset(json.loads(result.stdout)['files']))
         member = tarfile.TarInfo(tunnel)
         member.type, member.mode = tarfile.DIRTYPE, 0o755
         self.write_archive(member)

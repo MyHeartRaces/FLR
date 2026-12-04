@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "ci"))
@@ -41,6 +42,54 @@ class API:
 
 
 class LatestSource(unittest.TestCase):
+    def test_build_numbers_order_compiler_rebuilds_and_keep_the_same_inputs_stable(self):
+        upstream = "9.2.3"
+        builds = [(1, "1.27.4"), (1, "1.27.9"), (1, "1.27.10"), (1, "1.28.0"),
+                  (1, "2.0.0"), (2, "1.27.4")]
+        versions = [source.source_build_version(upstream, revision, compiler)
+                    for revision, compiler in builds]
+        self.assertEqual(versions[0], upstream + "-flr-random-sni.1001027004")
+        packages = [source.package_version(version) for version in versions]
+        numbers = [int(package.rsplit(".", 1)[1]) for package in packages]
+        self.assertEqual(numbers, sorted(set(numbers)))
+        self.assertEqual(source.source_build_version(upstream, *builds[0]), versions[0])
+        for revision, compiler in [(0, "1.27.4"), (True, "1.27.4"), (1, "1.27rc1"),
+                                   (1, "1.27.1000"), (1, "01.27.4")]:
+            with self.subTest(revision=revision, compiler=compiler), self.assertRaises(ValueError):
+                source.source_build_version(upstream, revision, compiler)
+
+    def test_prepare_uses_the_compiler_version_and_current_recipe(self):
+        pin = official_pin()
+        identity = {key: pin[key] for key in ("upstream_version", "upstream_tag", "upstream_commit",
+                                             "upstream_tree", "source_url")}
+        ref = {**PIN, "recipe_revision": 1}
+        api = mock.Mock()
+        api.read.return_value = b"synthetic archive"
+        with mock.patch.object(source, "resolve_latest_source", return_value=(identity, {})), \
+                mock.patch.object(source.sing_box_patch, "extract_source", return_value=PROJECT), \
+                mock.patch.object(source, "verify_official_tree"), \
+                mock.patch.object(source.sing_box_patch, "load_patch", return_value=pin["patch"]), \
+                mock.patch.object(source.sing_box_patch, "apply_patch", return_value=pin["patch"]):
+            older, _, _ = source.prepare_latest_source(api, ref, "1.27.4", PROJECT, PROJECT)
+            newer, _, _ = source.prepare_latest_source(api, ref, "1.27.5", PROJECT, PROJECT)
+        self.assertEqual(older["recipe_revision"], 1)
+        self.assertEqual(older["version"], "9.2.3-flr-random-sni.1001027004")
+        self.assertEqual(newer["version"], "9.2.3-flr-random-sni.1001027005")
+        self.assertEqual(newer["package_version"], "9.2.3.1001027005")
+        with self.assertRaises(ValueError):
+            source.validate_pin({**newer, "go_version": older["go_version"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "selection.json"
+            for selection in (newer, pin):
+                path.write_text(json.dumps({"format": source.SELECTION_FORMAT, "source_commit": "c" * 40,
+                                            "source_pin": selection}))
+                self.assertEqual(source.load_selected_pin(ref, tmp), selection)
+                if selection is newer:
+                    self.assertEqual(source.load_selected_pin(ref, tmp, "c" * 40), selection)
+                else:
+                    with self.assertRaisesRegex(ValueError, "recipe"):
+                        source.load_selected_pin(ref, tmp, "c" * 40)
+
     def test_latest_fetch_uses_official_stable_release_and_its_commit(self):
         api = API({"tag_name": "v9.2.3", "prerelease": False, "draft": False},
                   {"sha": "a" * 40, "commit": {"tree": {"sha": "b" * 40}}},

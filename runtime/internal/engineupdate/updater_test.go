@@ -194,6 +194,43 @@ func TestApplyPromotesAtomicallyAndKeepsLastGood(t *testing.T) {
 	}
 }
 
+func TestCompilerRebuildOfSameUpstreamGoesThroughCanary(t *testing.T) {
+	r := newRig(t, nil)
+	const first = "1.14.4-flr-random-sni.1001027004"
+	const next = "1.14.4-flr-random-sni.1001027005"
+	old := r.binSHA()
+	offer := func(buildVersion string) {
+		t.Helper()
+		bin := fakeBin(t, filepath.Join(t.TempDir(), "candidate"), buildVersion, []string{cap1}, true)
+		r.fetch.files[binURL] = bin
+		r.fetch.files[chanURL] = manifestFor(buildVersion, bin, []string{cap1}, t0.Add(-100*time.Hour))
+	}
+	offer(first)
+	if report := r.cycle(ModeApply).Engines["sing-box"]; report.Action != "promoted" {
+		t.Fatalf("migration from the legacy suffix did not promote: %+v", report)
+	}
+	firstHash := r.binSHA()
+	if lock := r.lock(); lock.Current.Version != first || lock.LastGood == nil || lock.LastGood.SHA256 != old {
+		t.Fatalf("legacy rollback state lost: %+v", lock)
+	}
+
+	offer(next)
+	if report := r.cycle(ModeApply).Engines["sing-box"]; report.Action != "promoted" {
+		t.Fatalf("new compiler build did not promote: %+v", report)
+	}
+	if lock := r.lock(); lock.Current.Version != next || lock.LastGood == nil || lock.LastGood.SHA256 != firstHash {
+		t.Fatalf("previous compiler build was not kept for rollback: %+v", lock)
+	}
+	newHash := r.binSHA()
+	offer(first)
+	if report := r.cycle(ModeApply).Engines["sing-box"]; report.Action != "none" || !strings.Contains(report.Reason, "older") {
+		t.Fatalf("older compiler build was not refused: %+v", report)
+	}
+	if len(r.canary.calls) != 2 || r.binSHA() != newHash {
+		t.Fatalf("expected two canaries and no downgrade: %v", r.canary.calls)
+	}
+}
+
 func TestCheckModeChangesNothing(t *testing.T) {
 	r := newRig(t, nil)
 	r.cycle(ModeCheck) // first run records the reconciled lock

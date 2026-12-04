@@ -1,14 +1,17 @@
 """Behavioral tests; never build, fetch dependencies, or run network protocols."""
 import base64
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +36,7 @@ class BuilderTests(unittest.TestCase):
             commit = 'a' * 40
             upstream_version = '9.0.0'
             files = {'cmd/sing-box/main.go': b'package main\n',
+                     'go.mod': b'module example.org/synthetic\n', 'go.sum': b'',
                      'option/hysteria2.go': b'type Hysteria2OutboundOptions struct {\n}\n',
                      'protocol/hysteria2/outbound.go': b'import (\n\t"context"\n)\n\tvar salamanderPassword string\n'}
             data = io.BytesIO()
@@ -58,15 +62,40 @@ class BuilderTests(unittest.TestCase):
                     ('manifest_sha256', 'original_tree_sha256', 'patched_tree_sha256')}},
             }
             selection = {'format': 'flr-sing-box-selection-v1', 'source_commit': 'c' * 40, 'source_pin': pin}
-            (root / 'selection.json').write_text(json.dumps(selection))
-            workspace = root / 'workspace'
-            result = subprocess.run(['python3', str(HERE / 'build.py'), '--archive', str(source_archive),
-                '--workdir', str(workspace), '--selection-dir', str(root), '--prepare-only'],
-                capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            saved = json.loads((workspace / 'receipt.json').read_text())
-            self.assertEqual(saved['upstream_version'], upstream_version)
-            self.assertEqual(saved['patched_tree_sha256'], proof['patched_tree_sha256'])
+            pin.pop('recipe_revision')
+            for revision in (None, 1):
+                with self.subTest(revision=revision):
+                    if revision:
+                        pin.update(recipe_revision=revision, version=f'{upstream_version}-flr-random-sni.1001099002',
+                                   package_version=f'{upstream_version}.1001099002')
+                    (root / 'selection.json').write_text(json.dumps(selection))
+                    workspace = root / f'prepare-{revision}'
+                    args = ['--archive', str(source_archive), '--workdir', str(workspace), '--selection-dir', str(root)]
+                    result = subprocess.run([sys.executable, str(HERE / 'build.py'), *args, '--prepare-only'],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    saved = json.loads((workspace / 'receipt.json').read_text())
+                    self.assertEqual(saved['upstream_version'], upstream_version)
+                    self.assertEqual(saved['custom_version'], pin['version'])
+                    self.assertEqual(saved['patched_tree_sha256'], proof['patched_tree_sha256'])
+
+            def simulated_go(go, source, env, args, **kwargs):
+                if args == ['version']:
+                    return 'go version go1.99.3 darwin/arm64'
+                if args[0] == 'build':
+                    Path(args[args.index('-o') + 1]).write_bytes(b'synthetic client build')
+                return ''
+
+            workspace = root / 'compile'
+            args = ['build.py', '--archive', str(source_archive), '--workdir', str(workspace), '--selection-dir',
+                    str(root), '--go', str(root / 'go'), '--module-cache', str(root / 'cache')]
+            with mock.patch.object(sys, 'argv', args), mock.patch.object(BUILD, 'run', side_effect=simulated_go), \
+                    mock.patch.object(BUILD, 'verify_modules', return_value={}), redirect_stdout(io.StringIO()):
+                BUILD.main()
+            compiled = json.loads((workspace / 'receipt.json').read_text())
+            rebuilt_version = f'{upstream_version}-flr-random-sni.1001099003'
+            self.assertEqual(compiled['custom_version'], rebuilt_version)
+            self.assertEqual(compiled['artifacts']['linux/arm64']['filename'], f'sing-box-{rebuilt_version}-linux-arm64')
 
 
 class SharedPatchLogicTests(unittest.TestCase):

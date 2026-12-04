@@ -60,9 +60,16 @@ Rules:
   `/usr/bin` but not the lock; the lock then follows the image's binary and
   keeps the blocked list.
 
-A rebuild with a newer Go compiler can produce a new hash at the same
-sing-box version. New firmware uses the rebuilt binary. Delivery through the
-in-place update channel requires a newer sing-box version or FLR patch revision.
+Patched sing-box builds identify the upstream release, the FLR recipe
+revision, and the stable Go compiler in the binary and package versions.
+The FLR suffix starts with the recipe revision, followed by three digits for
+each Go version component. Go 1.27.4 and recipe 1 produce suffix
+`1001027004`. A compiler-only rebuild therefore goes through the normal
+soak and canary checks. The updater continues to reject older versions
+automatically. Advance `recipe_revision` in the source lock when changing
+patch or build inputs that affect the binary at the same upstream and Go
+versions. The channel rejects older patched builds and different hashes
+that share a build version.
 
 ## 3. Router: `flr-controller engine`
 
