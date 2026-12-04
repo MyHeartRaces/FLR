@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'ci'))
-from engine_releases import IntegrityError, Incompatible
+from engine_releases import IntegrityError, Incompatible, NotFound
 import engine_compat as native
 import awg_release as awg
 
@@ -138,6 +139,61 @@ func (d *delayDialConn) Write() {
     def test_unrelated_function_tokens_cannot_supply_missing_build_semantic(self):
         with self.assertRaises(Incompatible):
             native.check_xray_ws_source(self.build.replace('q.Del("ed")', 'REMOVED')+'\nfunc unrelated() { q.Del("ed") }', self.dialer)
+
+
+class XrayReleaseSourceLayout(unittest.TestCase):
+    def test_release_source_accepts_legacy_and_split_layouts_with_all_checks(self):
+        source = Path(__file__).resolve().parents[1] / 'ci/resolve-engines.py'
+        spec = importlib.util.spec_from_file_location('resolve_engines', source)
+        resolver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(resolver)
+        tag = 'v9.0.0'
+        repo = 'XTLS/Xray-core'
+
+        def schema(*names):
+            return '\n'.join('type ' + name + ' struct {\n' + '\n'.join(
+                f' Field{i} string `json:"{field}"`'
+                for i, field in enumerate(sorted(native.XRAY_FIELDS[name]))) + '\n}' for name in names)
+
+        class Release:
+            def __init__(self, files):
+                self.files = files
+
+            def json(self, qualified_path):
+                prefix, suffix = repo + '/contents/', '?ref=' + tag
+                if not qualified_path.startswith(prefix) or not qualified_path.endswith(suffix):
+                    raise AssertionError('source is not bound to the fixture release')
+                path = qualified_path[len(prefix):-len(suffix)]
+                if path not in self.files:
+                    raise NotFound(path)
+                data = self.files[path].encode()
+                git_blob = hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
+                return {'sha': git_blob, 'encoding': 'base64', 'size': len(data),
+                        'content': base64.b64encode(data).decode()}
+
+        websocket = XrayWebSocketSemantics
+        dialer = 'transport/internet/websocket/dialer.go'
+        transport = 'infra/conf/transport_internet.go'
+        methods = 'infra/conf/transport_method.go'
+        legacy = {
+            dialer: websocket.dialer,
+            transport: schema(*(name for name in native.XRAY_FIELDS if name != 'GRPCConfig')) + '\n' + websocket.build,
+            'infra/conf/grpc.go': schema('GRPCConfig'),
+        }
+        split = {
+            dialer: websocket.dialer,
+            transport: schema('StreamConfig'),
+            methods: schema('GRPCConfig', 'WebSocketConfig', 'SplitHTTPConfig', 'XmuxConfig') + '\n' + websocket.build,
+            'infra/conf/transport_security.go': schema('TLSConfig', 'REALITYConfig'),
+            'infra/conf/transport_sockopt.go': schema('SocketConfig'),
+        }
+        for layout in (legacy, split):
+            with self.subTest(paths=layout.keys()):
+                self.assertEqual(set(resolver.resolve_xray_source(Release(layout), repo, tag)), set(layout))
+        split[methods] = split[methods].replace('json:"permit_without_stream"', 'json:"missing"')
+        with self.assertRaisesRegex(Incompatible, 'GRPCConfig.*permit_without_stream'):
+            resolver.resolve_xray_source(Release(split), repo, tag)
+
 
 class NativeFailureClassification(unittest.TestCase):
     def run_selection(self, result):

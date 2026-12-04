@@ -24,6 +24,10 @@ older upstream candidate for the prebuilt engines. The patched sing-box
 source build and OpenWrt use the current stable release and fail the run if
 it cannot be validated.
 
+For Xray, the source check recognizes the older combined transport schema and
+the current layout with separate method, security and socket option files.
+Both layouts must pass the same field, WebSocket and native config checks.
+
 [Updates between images](ENGINE-UPDATES.md)
 
 ## Compatibility checks

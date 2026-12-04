@@ -33,6 +33,38 @@ def resolve_source_engine(pin, contracts, folder):
     return item
 
 
+def resolve_xray_source(api, repository, tag):
+    configs = []
+    evidence = {}
+
+    def read_source(path):
+        blob = api.json(f'{repository}/contents/{path}?ref={tag}')
+        data = decode_blob(blob, blob.get('sha', ''))
+        evidence[path] = {'git_blob': blob['sha'], 'sha256': hashlib.sha256(data).hexdigest()}
+        return data.decode()
+
+    try:
+        transport = read_source('infra/conf/transport_internet.go')
+        configs.append(transport)
+        try:
+            websocket = read_source('infra/conf/transport_method.go')
+        except NotFound:
+            # Older releases kept the WebSocket builder in transport_internet.go
+            # and the gRPC schema in a separate file.
+            websocket = transport
+            configs.append(read_source('infra/conf/grpc.go'))
+        else:
+            configs.extend([websocket, read_source('infra/conf/transport_security.go'),
+                            read_source('infra/conf/transport_sockopt.go')])
+        dialer = read_source('transport/internet/websocket/dialer.go')
+    except NotFound as error:
+        raise Incompatible(f'Xray {tag} has no supported source layout: {error}') from error
+
+    check_xray_schema('\n'.join(configs))
+    check_xray_ws_source(websocket, dialer)
+    return evidence
+
+
 def main():
     require_ci()
     token = os.environ.pop('GITHUB_TOKEN', None)
@@ -72,23 +104,7 @@ def main():
                 host_asset,host_data=arm_asset,arm_data
             else:
                 host_asset,host_data=api.asset(candidate,repository,host_name)
-            source_schema = {}
-            if component == 'xray':
-                texts = {}
-                # gRPC's retained settings live in a separate matching-release file.
-                for path in ['infra/conf/transport_internet.go','infra/conf/grpc.go','transport/internet/websocket/dialer.go']:
-                    try:
-                        blob = api.json(repository + '/contents/' + path + '?ref=' + candidate['tag_name'])
-                    except NotFound as error:
-                        # The release moved the config schema this build checks: it is not
-                        # a proven-compatible candidate, so an older release is selected.
-                        raise Incompatible('xray ' + candidate['tag_name'] + ' no longer has ' + path) from error
-                    data = decode_blob(blob, blob.get('sha', ''))
-                    texts[path] = data.decode()
-                    source_schema[path] = {'git_blob':blob['sha'], 'sha256':hashlib.sha256(data).hexdigest()}
-                # Reject a known missing schema before any native subprocess.
-                check_xray_schema('\n'.join(texts.values()))
-                check_xray_ws_source(texts['infra/conf/transport_internet.go'], texts['transport/internet/websocket/dialer.go'])
+            source_schema = resolve_xray_source(api, repository, candidate['tag_name']) if component == 'xray' else {}
             evidence=contracts.validate(component,candidate,arm_data,host_data)
             if source_schema:
                 evidence['source_schema'] = source_schema
