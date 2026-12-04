@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: read
+env:
+  GOTOOLCHAIN: local
 
 concurrency:
   group: flint-image-${{ github.ref }}
@@ -28,7 +30,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
-          go-version: '1.26.8'
+          go-version: stable
+          check-latest: true
           cache: false
       - name: Check Go formatting
         run: |
@@ -78,8 +81,14 @@ jobs:
       - name: Export synthetic production profile contracts
         working-directory: runtime
         run: go run ./cmd/flr-compat ../out/engine-contracts internal/profile/testdata
-      - name: Build pinned FLR random-SNI sing-box without Naive (patched upstream source)
+      - name: Build current stable sing-box with the FLR patch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 ci/build-sing-box.py
+      - name: Resolve current stable OpenWrt and its matching SDK and ImageBuilder
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 ci/resolve-openwrt-pins.py --latest
       - name: Resolve source-built sing-box and official compatible stable engines
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -93,7 +102,9 @@ jobs:
             out/engine-contracts/
             out/resolved-versions.lock.json
             out/source-versions.lock.json
+            out/openwrt-pins/platform.json
             out/sing-box/receipt.json
+            out/sing-box/selection.json
             out/sing-box/SHA256SUMS
             out/sing-box/build-*.log
           if-no-files-found: ignore

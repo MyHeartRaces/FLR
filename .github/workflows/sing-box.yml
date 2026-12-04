@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  GOTOOLCHAIN: local
 concurrency:
   group: flr-sing-box-source-${{ github.ref }}
   cancel-in-progress: true
@@ -16,14 +18,17 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
-          go-version: '1.26.8'
+          go-version: stable
+          check-latest: true
           cache: false
       - name: Export owned synthetic production configurations
         working-directory: runtime
         run: go run ./cmd/flr-compat ../out/engine-contracts internal/profile/testdata
       - name: Check artifact guards
         run: python3 -m unittest discover -s tests
-      - name: Build both static targets from pinned source plus FLR patch, without Naive
+      - name: Build current stable sing-box with the FLR patch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 ci/build-sing-box.py
       - name: Check version, capability and every production sing-box configuration with matching AMD64 engine
         run: python3 ci/check-sing-box.py

@@ -8,23 +8,24 @@ import importlib.util
 from unittest.mock import patch
 
 from test_sing_box_source_build import PIN, fixture_binary, receipt, source
+from test_latest_sing_box import official_pin
 import test_engine_releases as release_tests
 from engine_compat import NativeContracts
 
 
-def write_source(folder):
-    record = receipt()
+def write_source(folder, pin=PIN):
+    record = receipt(pin)
     for arch in ['amd64', 'arm64']:
-        data = fixture_binary(arch=arch)
+        data = fixture_binary(arch=arch, compiler='go' + pin['go_version'], version=pin['version'])
         target = folder / ('linux-' + arch)
-        target.mkdir(parents=True)
+        target.mkdir(parents=True, exist_ok=True)
         (target / 'sing-box').write_bytes(data)
         (target / 'LICENSE').write_bytes(b'public license fixture')
         record['targets']['linux/' + arch].update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
-        archive = source.archive_bytes(PIN['version'], arch, data, b'public license fixture')
-        (folder / ('sing-box-' + PIN['version'] + '-linux-' + arch + '-static.tar.gz')).write_bytes(archive)
+        archive = source.archive_bytes(pin['version'], arch, data, b'public license fixture')
+        (folder / ('sing-box-' + pin['version'] + '-linux-' + arch + '-static.tar.gz')).write_bytes(archive)
     (folder / 'receipt.json').write_text(json.dumps(record))
-    return source.load_local(PIN, folder)
+    return source.load_local(pin, folder)
 
 
 class LocalSourceArtifacts(unittest.TestCase):
@@ -85,26 +86,64 @@ class LocalSourceArtifacts(unittest.TestCase):
 class MinimalResolvedLock(release_tests.ResolvedLockPayloadGate):
     def setUp(self):
         super().setUp()
-        built = write_source(self.root / 'out/sing-box')
         reference = json.loads((self.root / 'build/versions.lock.json').read_text())
         reference['sing_box'] = copy.deepcopy(PIN)
         raw = json.dumps(reference).encode()
         (self.root / 'build/versions.lock.json').write_bytes(raw)
         self.lock['engine_resolution']['source_lock_sha256'] = hashlib.sha256(raw).hexdigest()
+        self.add_source_selection(PIN)
+
+    def add_source_selection(self, pin):
+        built = write_source(self.root / 'out/sing-box', pin)
         original = self.lock['engine_resolution']['components']['sing_box']['compatibility']
         original.update(arm64_binary_sha256=built['receipt']['targets']['linux/arm64']['sha256'],
                         host_binary_sha256=built['receipt']['targets']['linux/amd64']['sha256'])
         original['payload_sha256']['usr/share/licenses/sing-box/LICENSE'] = built['license_sha256']
-        item = {'version': PIN['version'], 'release_tag': 'v'+PIN['version'], 'asset_kind': 'source-build',
-                'source_pin': copy.deepcopy(PIN), 'source_build': built['receipt'],
+        item = {'version': pin['version'], 'release_tag': 'v'+pin['version'], 'asset_kind': 'source-build',
+                'source_pin': copy.deepcopy(pin), 'source_build': built['receipt'],
                 'receipt_sha256': built['receipt_sha256'], 'compatibility': original,
                 'archive': built['archives']['arm64']['name'], 'sha256': built['archives']['arm64']['sha256'],
                 'validation_asset': {key: built['archives']['amd64'][key] for key in ['name', 'sha256']}}
-        self.lock['sing_box'] = {**PIN, **{key: item[key] for key in ['release_tag', 'archive', 'sha256']}}
+        self.lock['sing_box'] = {**pin, **{key: item[key] for key in ['release_tag', 'archive', 'sha256']}}
         self.lock['engine_resolution']['components']['sing_box'] = item
 
     def test_newer_exact_selection_accepted(self):
         self.assertEqual(self.load()['sing_box']['asset_kind'], 'source-build')
+
+    def test_latest_image_binds_firmware_engine_and_compiler_receipts(self):
+        pin = official_pin()
+        self.add_source_selection(pin)
+        reference_path = self.root / 'build/versions.lock.json'
+        reference = json.loads(reference_path.read_text())
+        reference['engine_policy'].update(openwrt_selection='official-current-stable',
+                                          sing_box_selection='official-stable-patched-source')
+        reference_path.write_text(json.dumps(reference))
+        record = self.lock['engine_resolution']
+        record['source_lock_sha256'] = hashlib.sha256(reference_path.read_bytes()).hexdigest()
+        self.lock['engine_policy'] = reference['engine_policy']
+        self.lock['runtime']['go_version'] = pin['go_version']
+        self.lock['openwrt'] = {**reference['openwrt'], 'version': '26.12.1'}
+        platform = {
+            'format': 'flr-openwrt-platform-v1',
+            'source_commit': record['source_commit'], 'source_lock_sha256': record['source_lock_sha256'],
+            'openwrt': self.lock['openwrt'],
+        }
+        folder = self.root / 'out/openwrt-pins'
+        folder.mkdir()
+        path = folder / 'platform.json'
+        path.write_text(json.dumps(platform))
+        record['platform_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (self.root / 'out/sing-box/selection.json').write_text(json.dumps({
+            'format': source.SELECTION_FORMAT, 'source_commit': record['source_commit'], 'source_pin': pin,
+        }))
+        self.assertEqual(self.load()['sing_box']['version'], pin['version'])
+        self.lock['runtime']['go_version'] = '1.26.8'
+        with self.assertRaisesRegex(ValueError, 'compiler'):
+            self.load()
+        self.lock['runtime']['go_version'] = pin['go_version']
+        path.write_text(path.read_text() + '\n')
+        with self.assertRaisesRegex(ValueError, 'platform receipt'):
+            self.load()
 
     def test_source_receipt_hash_and_compatibility_payload_must_agree(self):
         for field in ['receipt_sha256', 'source_build', 'compatibility', 'local_binary']:

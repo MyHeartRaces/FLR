@@ -101,7 +101,7 @@ func (b *Broker) ResolveClient(ctx context.Context, q *mdns.Msg, view View) (*md
 		return r, nil
 	case FilterRewrite:
 		name := q.Question[0].Name
-		if q.Question[0].Qtype != mdns.TypeA && routingNeedsAddress(b.pol.Load(), name, view) {
+		if q.Question[0].Qtype != mdns.TypeA && routingNeedsAddress(b.pol.Load(), name, target, view) {
 			return emptyReply(q), nil
 		}
 		cname := &mdns.CNAME{Hdr: mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeCNAME, Class: mdns.ClassINET, Ttl: 300}, Target: mdns.Fqdn(target)}
@@ -119,7 +119,7 @@ func (b *Broker) ResolveClient(ctx context.Context, q *mdns.Msg, view View) (*md
 			return nil, e
 		}
 		r := r2.Copy()
-		if len(r.Answer) == 0 && routingNeedsAddress(b.pol.Load(), name, view) {
+		if len(r.Answer) == 0 && routingNeedsAddress(b.pol.Load(), name, target, view) {
 			r.Question, r.Id = q.Question, q.Id
 			return r, nil
 		}
@@ -194,7 +194,15 @@ func domainDecision(p *policy.Policy, name, alias string) (contract.Class, strin
 		return class, source
 	}
 	targetClass, targetSource := p.DomainDecision(alias)
-	if targetClass != contract.Local && source != "" && (class == contract.General || class == contract.Games) {
+	if targetClass == contract.Local {
+		return targetClass, targetSource
+	}
+	if source != "" && (class == contract.General || class == contract.Games) {
+		return class, source
+	}
+	// Retain a custom Direct rule on the original name through a rewrite
+	// unless the target is itself protected by an explicit VPN rule.
+	if source == policy.CustomDirectSource && (targetClass == contract.Direct || targetSource == "") {
 		return class, source
 	}
 	return targetClass, targetSource
@@ -276,15 +284,16 @@ func aliasQuery(qtype uint16) bool {
 	return false
 }
 
-func routingNeedsAddress(p *policy.Policy, name string, view View) bool {
-	if p == nil || p.DefaultClass() != contract.Direct || view.Source == "device-profile" || strings.HasPrefix(view.ID, "session:") {
+func routingNeedsAddress(p *policy.Policy, name, alias string, view View) bool {
+	if p == nil || view.Source == "device-profile" || strings.HasPrefix(view.ID, "session:") {
 		return false
 	}
-	class := view.Class
+	class, source := view.Class, view.Source
 	if view.ID == "" {
-		class = p.ClassifyDomain(name)
+		class, source = domainDecision(p, name, alias)
 	}
-	return class == contract.General || class == contract.Games
+	return (class == contract.Direct && source == policy.CustomDirectSource) ||
+		(p.DefaultClass() == contract.Direct && (class == contract.General || class == contract.Games))
 }
 
 func emptyReply(q *mdns.Msg) *mdns.Msg {
@@ -294,8 +303,8 @@ func emptyReply(q *mdns.Msg) *mdns.Msg {
 	return r
 }
 
-// rewrittenFrom keeps protected names protected when the DNS filter rewrites
-// them to another host. The query still asks upstream for the rewrite target.
+// rewrittenFrom preserves the routing rule when the DNS filter rewrites a
+// name. The query still asks upstream for the rewrite target.
 func (b *Broker) resolve(ctx context.Context, q *mdns.Msg, view View, rewrittenFrom string) (*mdns.Msg, error) {
 	if q.Response || len(q.Question) != 1 || q.Opcode != mdns.OpcodeQuery {
 		return nil, fmt.Errorf("invalid query")
@@ -330,9 +339,9 @@ func (b *Broker) resolve(ctx context.Context, q *mdns.Msg, view View, rewrittenF
 		view = View{ID: string(class), Generation: gen, Class: class, Source: source, Channel: channel}
 	}
 	view.Alias = alias
-	protectedName := routingNeedsAddress(pol, name, view)
-	if protectedName && aliasQuery(q.Question[0].Qtype) {
-		// Clients must obtain an A record so the broker can install the VPN
+	needsAddress := routingNeedsAddress(pol, name, alias, view)
+	if needsAddress && aliasQuery(q.Question[0].Qtype) {
+		// Clients must obtain an A record so the broker installs the routing
 		// binding before an IPv4 connection. Service bindings can skip that lookup.
 		return emptyReply(q), nil
 	}
@@ -381,9 +390,10 @@ func (b *Broker) resolve(ctx context.Context, q *mdns.Msg, view View, rewrittenF
 			return nil, e
 		}
 	}
+	cacheAt := time.Now()
 	ClampReply(r)
 	var minTTL uint32
-	if protectedName {
+	if needsAddress {
 		// A zero-TTL answer can still be used immediately for one connection.
 		minTTL = 5
 	}
@@ -396,7 +406,7 @@ func (b *Broker) resolve(ctx context.Context, q *mdns.Msg, view View, rewrittenF
 	if pol != b.pol.Load() {
 		return nil, fmt.Errorf("routing policy changed during DNS lookup")
 	}
-	if protectedName {
+	if needsAddress {
 		var ipv4 bool
 		for _, record := range rs {
 			ipv4 = ipv4 || record.IP.Is4()
@@ -407,13 +417,13 @@ func (b *Broker) resolve(ctx context.Context, q *mdns.Msg, view View, rewrittenF
 			unboundAlias = unboundAlias || kind == mdns.TypeCNAME || kind == mdns.TypeDNAME
 		}
 		if !ipv4 && unboundAlias {
-			// Do not send a standalone alias that could lead to a direct A lookup.
+			// A standalone alias can resolve without the original routing rule.
 			code := r.Rcode
 			r = emptyReply(q)
 			r.Rcode = code
 		}
 	}
-	if (q.Question[0].Qtype == mdns.TypeA || protectedName) && view.Class != contract.Local && !strings.HasPrefix(view.ID, "session:") && view.Source != "device-profile" && b.mappings != nil {
+	if (q.Question[0].Qtype == mdns.TypeA || needsAddress) && view.Class != contract.Local && !strings.HasPrefix(view.ID, "session:") && view.Source != "device-profile" && b.mappings != nil {
 		if source == "" && view.Class == contract.General {
 			var direct, vpn []AddressTTL
 			for _, record := range rs {
@@ -439,7 +449,8 @@ func (b *Broker) resolve(ctx context.Context, q *mdns.Msg, view View, rewrittenF
 		}
 	}
 	if !hit {
-		b.cache.Put(view, q, r, time.Now())
+		// Cache only a published answer and count its lifetime from resolution.
+		b.cache.Put(view, q, r, cacheAt)
 	}
 	r.Id = q.Id
 	return r, nil

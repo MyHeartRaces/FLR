@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 import sys
 
-from awg_release import MODULE_REPO, TOOLS_REPO, resolve_pair, decode_blob
+from awg_release import TOOLS_REPO, awg_version, resolve_pair, decode_blob
 from engine_compat import NativeContracts, require_ci, check_xray_schema, check_xray_ws_source
-from engine_releases import OfficialAPI, stable, select_compatible, validate_asset, Incompatible, NotFound, REPOSITORIES, asset_names, validate_selection
-from sing_box_source import load_local
+from engine_releases import OfficialAPI, select_compatible, validate_asset, Incompatible, NotFound, REPOSITORIES, asset_names, validate_selection
+from buildlib import load_openwrt_platform
+from sing_box_source import load_local, load_selected_pin
 
 
 def resolve_source_engine(pin, contracts, folder):
@@ -21,7 +22,8 @@ def resolve_source_engine(pin, contracts, folder):
             'source_pin': copy.deepcopy(pin), 'source_build': built['receipt'], 'receipt_sha256': built['receipt_sha256'],
             'archive': built['archives']['arm64']['name'], 'sha256': built['archives']['arm64']['sha256'],
             'validation_asset': {key: built['archives']['amd64'][key] for key in ['name', 'sha256']},
-            'compatibility': evidence, 'requested_tag': release['tag_name'], 'selected_tag': release['tag_name'], 'rejected': []}
+            'compatibility': evidence, 'requested_tag': pin.get('upstream_tag', release['tag_name']),
+            'selected_tag': pin.get('upstream_tag', release['tag_name']), 'rejected': []}
     validate_selection('sing_box', item)
     for arch, key in [('arm64', 'arm64_binary_sha256'), ('amd64', 'host_binary_sha256')]:
         if evidence.get(key) != built['receipt']['targets']['linux/' + arch]['sha256']:
@@ -31,18 +33,9 @@ def resolve_source_engine(pin, contracts, folder):
     return item
 
 
-def releases(api, repository, reference):
-    candidates=api.releases(repository)
-    if reference not in [r['tag_name'] for r in candidates]:
-        fallback=api.json(repository+'/releases/tags/'+reference)
-        if not stable([fallback]):
-            raise Incompatible('reference build release is no longer an official stable candidate')
-        candidates.append(fallback)
-    return candidates
-
-
 def main():
     require_ci()
+    token = os.environ.pop('GITHUB_TOKEN', None)
     project=Path(__file__).resolve().parents[1]
     output=project/'out'
     output.mkdir(exist_ok=True)
@@ -50,20 +43,26 @@ def main():
     reference=json.loads(source_bytes)
     lock=copy.deepcopy(reference)
     contracts=NativeContracts(output/'engine-contracts',output/'engine-validation')
-    api=OfficialAPI(os.environ.get('GITHUB_TOKEN'))
+    api=OfficialAPI(token)
     record={'format':'flr-engine-resolution-v1','source_commit':os.environ['GITHUB_SHA'],
             'source_lock_sha256':hashlib.sha256(source_bytes).hexdigest(),
             'contract_sha256':contracts.digest,'policy':'latest-compatible-stable',
             'hardware_tested':False,'end_to_end_tested':False,'components':{}}
+    platform, platform_digest = load_openwrt_platform(
+        reference['openwrt'], output, record['source_commit'], record['source_lock_sha256'])
+    lock['openwrt'] = platform
+    record['platform_sha256'] = platform_digest
     licenses = {}
-    selected_source = resolve_source_engine(reference['sing_box'], contracts, output / 'sing-box')
+    source_folder = output / 'sing-box'
+    pin = load_selected_pin(reference['sing_box'], source_folder, record['source_commit'])
+    selected_source = resolve_source_engine(pin, contracts, source_folder)
     record['components']['sing_box'] = selected_source
-    lock['sing_box'].update({key: selected_source[key] for key in ['release_tag', 'archive', 'sha256']})
+    lock['sing_box'] = {**pin, **{key: selected_source[key] for key in ['release_tag', 'archive', 'sha256']}}
+    lock['runtime']['go_version'] = pin['go_version']
     for component,repository in REPOSITORIES.items():
         if component == 'sing_box':
             continue
-        previous=reference['sing_box'] if component=='sing_box' else reference['native'][component]
-        candidates=releases(api,repository,'v'+previous['version'])
+        candidates=api.releases(repository)
         checked={}
         def check(candidate):
             version=candidate['tag_name'].removeprefix('v')
@@ -116,8 +115,8 @@ def main():
         record['components'][component]={'requested_tag':candidates[0]['tag_name'],'selected_tag':chosen['tag_name'],
                                         'rejected':rejected,**selected}
         lock['native'][component].update({k:selected[k] for k in ('version','release_tag','archive','url','sha256')})
-    tool_releases=releases(api,TOOLS_REPO,'v'+reference['awg']['tools_version'])
-    module,tools,rejected=resolve_pair(api,'v'+reference['awg']['module_version'],tool_releases)
+    tool_releases=api.releases(TOOLS_REPO, version_key=awg_version)
+    module,tools,rejected=resolve_pair(api,tool_releases)
     for name,selected in [('awg_module',module),('awg_tools',tools)]:
         record['components'][name]={**selected,'level':'official-git-blob-and-paired-uapi; SDK ABI/netifd required',
                                     'rejected':rejected,'hardware_tested':False}

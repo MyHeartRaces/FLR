@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build only the pinned, FLR-patched sing-box engine, exclusively in approved disposable CI."""
+"""Build the current official stable sing-box with the FLR patch in disposable CI."""
 import hashlib
 import json
 import os
@@ -10,14 +10,16 @@ import tempfile
 
 from engine_compat import require_ci
 from engine_releases import OfficialAPI
-from sing_box_source import validate_pin, unpack_source, patch_source, manifest_digests, validate_binary, validate_host_binary, validate_receipt, archive_bytes
+from sing_box_source import (SELECTION_FORMAT, manifest_digests, prepare_latest_source,
+                             validate_binary, validate_host_binary, validate_receipt, archive_bytes)
 
 
 def main():
     # Check before even reading a source URL or invoking any compiler.
     require_ci()
+    token = os.environ.pop('GITHUB_TOKEN', None)
     project = Path(__file__).resolve().parents[1]
-    pin = validate_pin(json.loads((project / 'build/versions.lock.json').read_text())['sing_box'])
+    reference = json.loads((project / 'build/versions.lock.json').read_text())['sing_box']
     output = project / 'out/sing-box'
     output.mkdir(parents=True, exist_ok=True)
     base_env = {**os.environ, 'GOTOOLCHAIN': 'local', 'GOENV': 'off', 'GOFLAGS': '',
@@ -25,22 +27,25 @@ def main():
                 'GOPROXY': 'https://proxy.golang.org', 'GOSUMDB': 'sum.golang.org',
                 'GOPRIVATE': '', 'GONOPROXY': '', 'GONOSUMDB': ''}
     version = subprocess.check_output(['go', 'version'], env=base_env, text=True, timeout=10)
-    if not re.fullmatch(r'go version go' + re.escape(pin['go_version']) + r' linux/amd64\n', version):
-        raise ValueError('exact approved Go compiler required')
-    source = OfficialAPI().read(pin['source_url'], 32 * 1024 * 1024)
-    receipt = {'version': 1, 'asset_kind': 'source-build', 'upstream_version': pin['upstream_version'],
-               'custom_version': pin['version'], 'capabilities': pin['capabilities'],
-               **{key: pin[key] for key in ['upstream_commit', 'source_url', 'source_sha256',
-                                            'go_version', 'tags', 'cgo_enabled']},
-               'targets': {}, 'linked_modules': [], 'hardware_tested': False, 'end_to_end_tested': False}
+    go = re.fullmatch(r'go version go([0-9]+\.[0-9]+\.[0-9]+) linux/amd64\n', version)
+    if not go:
+        raise ValueError('stable Linux AMD64 Go compiler required')
+    source_commit = os.environ.get('GITHUB_SHA', '')
+    if not re.fullmatch('[0-9a-f]{40}', source_commit):
+        raise ValueError('source checkout commit required')
     payloads = {}
     sums = []
     with tempfile.TemporaryDirectory(prefix='flr-sing-box-source-') as temp:
-        root = unpack_source(pin, source, Path(temp))
+        pin, root, patch = prepare_latest_source(OfficialAPI(token),
+                                                reference, go[1], Path(temp), project)
+        receipt = {'version': 1, 'asset_kind': 'source-build', 'upstream_version': pin['upstream_version'],
+                   'custom_version': pin['version'], 'capabilities': pin['capabilities'],
+                   **{key: pin[key] for key in ['upstream_tag', 'upstream_commit', 'upstream_tree', 'source_url',
+                                                'source_sha256', 'go_version', 'tags', 'cgo_enabled']},
+                   'targets': {}, 'linked_modules': [], 'hardware_tested': False, 'end_to_end_tested': False}
         # go.mod/go.sum digests are derived from the archive-verified source (see sing_box_source).
         derived = manifest_digests(root)
         receipt.update(derived)
-        patch = patch_source(pin, root, project)
         # Offline wrapper tests authored with the patch; no TLS handshake or tunnel is executed.
         with (output / 'build-patch-tests.log').open('wb') as stream:
             subprocess.run(['go', 'test', '-mod=readonly', '-tags', ','.join(pin['tags']),
@@ -76,12 +81,14 @@ def main():
             sums.append(hashlib.sha256(archive).hexdigest() + '  ' + name)
         if manifest_digests(root) != derived:
             raise ValueError('compiler changed the dependency manifests')
-    # Executes the AMD64 binary: reported version and flr-capabilities must match the pin.
+    # Executes the AMD64 binary and checks its reported version and capabilities.
     validate_host_binary(pin, output / 'linux-amd64/sing-box')
     receipt['linked_modules'] = sorted({name for item in receipt['targets'].values() for name in item['linked_modules']})
     validate_receipt(pin, receipt, payloads)
     (output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     (output / 'SHA256SUMS').write_text('\n'.join(sums) + '\n')
+    selection = {'format': SELECTION_FORMAT, 'source_commit': source_commit, 'source_pin': pin}
+    (output / 'selection.json').write_text(json.dumps(selection, indent=2) + '\n')
     print(json.dumps({'source_build': pin['upstream_commit'], 'version': pin['version'], 'targets': list(receipt['targets']),
                       'receipt': 'out/sing-box/receipt.json', 'native_config_validation': 'required before image'}))
 

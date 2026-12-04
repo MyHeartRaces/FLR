@@ -28,6 +28,14 @@ type Options struct {
 	Net lan.LAN `json:"-"`
 }
 
+// CustomDirectDNSSet carries DNS answers for explicit Direct domain rules.
+const CustomDirectDNSSet = "custom_direct_dns4"
+
+// DomainMappingSets are the timeout sets refreshed by the DNS broker.
+func DomainMappingSets() []string {
+	return []string{CustomDirectDNSSet, "required4", "essential4", "games4", "services4", "direct_domains4"}
+}
+
 // ResolveLAN returns the router LAN. A non-nil error means discovery failed
 // and the returned LAN is the legacy fallback; callers must surface it.
 func (o Options) ResolveLAN() (lan.LAN, error) {
@@ -215,7 +223,7 @@ func Build(p *policy.Policy, o Options) (Batch, error) {
 	for _, class := range []contract.Class{contract.Direct, contract.General} {
 		fmt.Fprintf(&s, " chain profile_%s { ct mark set (ct mark & 0x007fffff) | %#08x; goto selected; }\n", class, contract.ClassMark(class))
 	}
-	for _, name := range []string{"required4", "essential4", "games4", "services4", "direct_domains4"} {
+	for _, name := range DomainMappingSets() {
 		fmt.Fprintf(&s, " set %s { type ipv4_addr; flags timeout; timeout 1h; }\n", name)
 	}
 	fmt.Fprintf(&s, " map egress { type mark : verdict; elements = { 0x01000000 : goto %s, 0x02000000 : goto %s }; }\n", o.Selection.General, o.Selection.Games)
@@ -241,17 +249,22 @@ func Build(p *policy.Policy, o Options) (Batch, error) {
 	assign(contract.General)
 	s.WriteString("  ip daddr @custom_direct4 ")
 	assign(contract.Direct)
+	// DNS answers can share an IP and expire at different times. Give a live
+	// VPN answer precedence over a Direct answer and General over Games
+	// without moving the static rules or device overrides.
+	fmt.Fprintf(&s, "  ip daddr @%s ip daddr != @required4 ip daddr != @games4 ip daddr != @services4 ", CustomDirectDNSSet)
+	assign(contract.Direct)
 	s.WriteString("  ip daddr @required4 ")
 	assign(contract.General)
 	s.WriteString("  ip daddr @required_static4 ")
 	assign(contract.General)
-	s.WriteString("  ip daddr @essential4 ")
+	s.WriteString("  ip daddr @essential4 ip daddr != @games4 ip daddr != @services4 ")
 	assign(contract.Direct)
 	s.WriteString("  ip daddr @essential_static4 ")
 	assign(contract.Direct)
 	s.WriteString("  ip saddr @profile_games4 ")
 	assign(contract.Games)
-	s.WriteString("  ip daddr @games4 ")
+	s.WriteString("  ip daddr @games4 ip daddr != @services4 ")
 	assign(contract.Games)
 	s.WriteString("  ip daddr @games_static4 ")
 	assign(contract.Games)

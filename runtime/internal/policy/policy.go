@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/MyHeartRaces/FLR/runtime/internal/contract"
@@ -27,7 +28,36 @@ type match struct {
 	keywords []string
 	regex    []*regexp.Regexp
 	prefixes []netip.Prefix
+	ipv4     []ipv4Range
 }
+
+type ipv4Range struct{ first, last uint32 }
+
+// Each ruleset only needs a membership test. Merging its IPv4 ranges permits
+// binary search even when the original prefixes overlap or nest.
+func indexIPv4(prefixes []netip.Prefix) []ipv4Range {
+	var ranges []ipv4Range
+	for _, prefix := range prefixes {
+		if !prefix.Addr().Is4() {
+			continue
+		}
+		first := v4(prefix.Addr())
+		hostMask := uint32((uint64(1) << (32 - prefix.Bits())) - 1)
+		ranges = append(ranges, ipv4Range{first, first | hostMask})
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].first < ranges[j].first })
+	merged := ranges[:0]
+	for _, next := range ranges {
+		if len(merged) == 0 || uint64(next.first) > uint64(merged[len(merged)-1].last)+1 {
+			merged = append(merged, next)
+		} else {
+			last := &merged[len(merged)-1]
+			last.last = max(last.last, next.last)
+		}
+	}
+	return merged
+}
+
 type Policy struct {
 	sources       map[string]*match
 	defaultClass  Class
@@ -120,6 +150,7 @@ func Load(dir string) (*Policy, error) {
 				}
 			}
 		}
+		m.ipv4 = indexIPv4(m.prefixes)
 		p.sources[name] = m
 	}
 	return p, nil
@@ -156,8 +187,14 @@ func (m *match) domain(s string) bool {
 	return false
 }
 func (m *match) ip(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.Is4() && len(m.ipv4) > 0 {
+		addr := v4(ip)
+		i := sort.Search(len(m.ipv4), func(i int) bool { return m.ipv4[i].last >= addr })
+		return i < len(m.ipv4) && m.ipv4[i].first <= addr
+	}
 	for _, p := range m.prefixes {
-		if p.Contains(ip.Unmap()) {
+		if p.Contains(ip) {
 			return true
 		}
 	}
@@ -245,6 +282,8 @@ func loadInstalled(overlay, image string) (*Policy, string, error, error) {
 		overlayErr = fmt.Errorf("private policy overlay ignored: %w", e)
 	} else if !os.IsNotExist(e) {
 		overlayErr = fmt.Errorf("private policy overlay unreadable: %w", e)
+	} else if _, e := os.Lstat(overlay); !os.IsNotExist(e) {
+		overlayErr = fmt.Errorf("private policy overlay is missing policy.json")
 	}
 	p, e := Load(image)
 	return p, image, overlayErr, e
@@ -321,4 +360,12 @@ func (p *Policy) ForMode(mode string) *Policy {
 		v.sources[CustomVPNSource] = p.customVPNOnly
 	}
 	return v
+}
+
+// ForTunnelProfile uses a separately managed Tunnel policy. Its stored lists
+// and explicit Direct exceptions are active with an ISP default.
+func (p *Policy) ForTunnelProfile() *Policy {
+	view := *p
+	view.defaultClass = Direct
+	return &view
 }

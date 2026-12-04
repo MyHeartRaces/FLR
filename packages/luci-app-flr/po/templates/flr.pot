@@ -1182,7 +1182,7 @@ msgid "Installed policy"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:55
-msgid "The private overlay from /etc/flr-runtime/policy is installed."
+msgid "A private overlay is installed."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:55
@@ -1246,7 +1246,7 @@ msgid "Default mode. Traffic uses the VPN unless an installed direct list or cus
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:23
-msgid "Traffic uses the ISP by default. Protected destinations, game platforms, VPN services and custom VPN rules use the VPN. Custom Direct rules are inactive."
+msgid "Traffic uses the ISP by default. VPN lists and VPN rules send matching traffic through the VPN. A more specific custom direct rule takes precedence over a broader VPN rule."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:24
@@ -1347,10 +1347,6 @@ msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:67
 msgid "Rulesets"
-msgstr ""
-
-#: htdocs/luci-static/resources/view/flr/routing/overview.js:68
-msgid "Counts per matcher kind of the policy in use. Lists switched off by the routing mode stay listed but do not route."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:69
@@ -1618,7 +1614,7 @@ msgid "Imported: %s."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:43
-msgid "Downloads the effective routing configuration as one JSON file: the policy in use (private overlay or image default), all its rulesets and the custom rules. The file contains your private routing lists; keep it private."
+msgid "Downloads the profile’s policy, rulesets and custom rules in one JSON file. The file contains your private routing lists."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:45 root/usr/share/luci/menu.d/luci-app-flr.json
@@ -1626,7 +1622,7 @@ msgid "Import"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:46
-msgid "Accepts a file from this export or a custom rules file. A policy in the file replaces the private overlay and custom rules in it replace the stored ones; parts the file does not contain stay as they are. The router checks the whole file before changing anything, keeps the current overlay as the backup and applies the result to new connections without restarting the VPN."
+msgid "Accepts an export or a custom rules file. Each part of the file replaces the corresponding part of the selected profile. The router checks the whole file before saving."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:47
@@ -1638,7 +1634,7 @@ msgid "Apply the installed policy"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:49
-msgid "Reloads the installed policy and the custom rules and applies them to new connections, for example after installing an overlay by hand. Existing connections keep their route."
+msgid "Reloads the policy and custom rules for the selected profile. Changes to the active profile apply to new connections."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:50
@@ -2065,7 +2061,7 @@ msgid "RoscomVPN routing profile"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:120
-msgid "Converts a RoscomVPN routing profile (Happ or INCY JSON, or its routing link) into the private policy overlay. DirectSites and DirectIp become direct lists for Full proxy. ProxySites and ProxyIp become VPN rules for Full proxy and Tunnel. Private destinations stay local in every mode. The import keeps your custom rules. FLR uses its own DNS and routing settings."
+msgid "Converts a RoscomVPN routing profile (Happ or INCY JSON, or its routing link) into the selected profile’s private policy overlay. DirectSites and DirectIp become direct lists. ProxySites and ProxyIp become VPN lists. Private destinations stay local and custom rules stay on the router."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:88
@@ -2193,7 +2189,7 @@ msgid "an address in ProxyIp goes through the VPN even when its name is in Direc
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:80
-msgid "DirectSites and DirectIp take effect in Full proxy (split)"
+msgid "DirectSites and DirectIp become direct rules in the selected routing profile"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:81
@@ -2202,4 +2198,48 @@ msgstr ""
 
 #: htdocs/luci-static/resources/view/flr/routing/transfer.js:82
 msgid "attribute filters follow Xray: geosite:name@attr keeps domains with the attribute key attr; a leading ! is part of the key"
+msgstr ""
+
+#: htdocs/luci-static/resources/flr.js:195
+msgid "Routing profile"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/routing/transfer.js:18
+msgid "Routing profile — %s"
+msgstr ""
+
+#: htdocs/luci-static/resources/flr.js:199
+msgid "This profile is active."
+msgstr ""
+
+#: htdocs/luci-static/resources/flr.js:199
+msgid "This profile takes effect when its routing mode is active."
+msgstr ""
+
+#: htdocs/luci-static/resources/flr.js:260
+msgid "Saved in the %s profile. Changes take effect when that mode is active."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/routing/overview.js:129
+msgid "In this profile"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/routing/rules.js:81
+msgid "Full proxy and Tunnel each have VPN and direct rules. Changes to active rules apply to new connections."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/routing/overview.js:107
+msgid "included"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/routing/overview.js:107
+msgid "excluded"
+msgstr ""
+
+#: htdocs/luci-static/resources/flr.js:201
+msgid "This profile is selected."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/routing/overview.js:23
+msgid "Traffic uses the ISP by default. Protected destinations, game platforms, VPN services and custom VPN rules use the VPN. Custom Direct rules are inactive."
 msgstr ""

@@ -95,7 +95,7 @@ with socket.socket(socket.AF_INET,kind) as s:
 def validate_receipt(record, source):
     required_true=['qualified','tcp_udp_old_proxy_survived','new_flows_awg','ready_proxy_reused','proxy_process_link_routes_unchanged']
     required_true+=['direct_default_with_vpn_down','explicit_vpn_blocked_with_vpn_down','lan_reachable_with_vpn_down','tcp_udp_old_proxy_survived_mode_change','direct_ignores_vpn_and_device_rules']
-    required_true+=['anchored_tcp_udp_survived_carrier_retirement']
+    required_true+=['shared_dns_binding_timeouts_protect_tcp_udp','anchored_tcp_udp_survived_carrier_retirement']
     required_false=['wan_leak','real_tunnels_tested','hardware_tested']
     if not re.fullmatch(r'[a-f0-9]{40}', source or '') or record.get('source')!=source:
         raise ValueError('kernel receipt source differs from final build')
@@ -303,6 +303,26 @@ def qualify(renderer, policy, output):
         sample('sample', 'P', policy_client)
         sample('new', 'W', policy_client)
         sample('new '+EXPLICIT_VPN, 'P', policy_client)
+
+        # A shared Direct DNS address stays protected while either VPN answer
+        # is live. Let the kernel expire General without republishing the sets.
+        short_dns_ttl = 5
+        install_started = time.monotonic()
+        ns('r', 'nft', '-f', '-', data=(
+            f'add element inet flr required4 {{ {UNMATCHED} timeout {short_dns_ttl}s }}\n'
+            f'add element inet flr games4 {{ {UNMATCHED} timeout 1m }}\n'
+            f'add element inet flr custom_direct_dns4 {{ {UNMATCHED} timeout 1m }}\n'
+        ))
+        latest_expiry = time.monotonic() + short_dns_ttl
+        sample('new', 'P', policy_client)
+        if time.monotonic() >= install_started + short_dns_ttl:
+            raise ValueError('initial shared DNS probe did not finish before the short timeout')
+        time.sleep(max(0, latest_expiry - time.monotonic()) + .1)
+        sample('new', 'P', policy_client)
+        ns('r', 'nft', '-f', '-', data=f'delete element inet flr games4 {{ {UNMATCHED} }}\n')
+        sample('new', 'W', policy_client)
+        ns('r', 'nft', '-f', '-', data='flush set inet flr required4\nflush set inet flr custom_direct_dns4\n')
+
         ns('r', 'nft', '-f', '-', data=rendered['down'])
         sample('sample', 'P', policy_client)
         sample('new', 'W', policy_client)
@@ -366,6 +386,7 @@ def qualify(renderer, policy, output):
             'lan_reachable_with_vpn_down': True, 'tcp_udp_old_proxy_survived_mode_change': True,
             'direct_mode_wan_guard_dropped_packets': direct_drops,
             'direct_ignores_vpn_and_device_rules': True,
+            'shared_dns_binding_timeouts_protect_tcp_udp': True,
             'anchored_tcp_udp_survived_carrier_retirement': True,
             'anchored_forward_guard_dropped_packets': anchor_forward_drops,
             'anchored_output_guard_dropped_packets': anchor_output_drops}

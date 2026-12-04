@@ -1,6 +1,7 @@
 """Static validation of a GL-MT6000 sysupgrade; no device operations."""
 
 import hashlib
+import re
 from pathlib import Path, PurePosixPath
 import struct
 import tarfile
@@ -47,6 +48,8 @@ def check_sysupgrade(path, metadata, lock):
 
 
 def check_manifest(text, lock):
+    from awg_release import awg_package_version
+
     packages = {}
     for line in text.splitlines():
         if " - " in line:
@@ -63,8 +66,8 @@ def check_manifest(text, lock):
     if kernel != required_kernel:
         raise ValueError("kernel version or ABI mismatch: " + kernel)
     versions = {
-        "kmod-amneziawg": expected["kernel"] + "." + lock["awg"]["module_version"],
-        "amneziawg-tools": lock["awg"]["tools_version"],
+        "kmod-amneziawg": expected["kernel"] + "." + awg_package_version(lock["awg"]["module_version"]),
+        "amneziawg-tools": awg_package_version(lock["awg"]["tools_version"]),
         "flint-sing-box": sing_box_package_version(lock["sing_box"]),
     }
     for name in ['kmod-nfnetlink-queue', 'kmod-nft-queue']:
@@ -345,11 +348,50 @@ def check_queue_modules(root, lock):
             raise ValueError('native queue module kernel vermagic mismatch: ' + name)
 
 
+def load_openwrt_platform(reference, output, source_commit, source_lock_sha256):
+    """Read the selected platform and tie the SDK and image to one CI receipt."""
+    import json
+
+    path = output / 'openwrt-pins/platform.json'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 32768:
+        raise ValueError('verified OpenWrt platform receipt required')
+    raw = path.read_bytes()
+    receipt = json.loads(raw)
+    if (not isinstance(receipt, dict) or receipt.get('format') != 'flr-openwrt-platform-v1'
+            or receipt.get('source_commit') != source_commit
+            or receipt.get('source_lock_sha256') != source_lock_sha256):
+        raise ValueError('OpenWrt platform receipt belongs to a different source snapshot')
+    section = receipt.get('openwrt')
+    if not isinstance(section, dict) or set(section) - {'kernel_release'} != set(reference) - {'kernel_release'}:
+        raise ValueError('resolved OpenWrt platform fields rejected')
+    for key in ('target', 'profile', 'supported_device', 'arch'):
+        if section.get(key) != reference.get(key):
+            raise ValueError('resolved OpenWrt hardware target changed: ' + key)
+    for key, pattern in {
+        'version': r'[0-9]{2}\.[0-9]{2}\.[0-9]{1,2}', 'kernel': r'[0-9]+\.[0-9]+\.[0-9]+',
+        'kernel_abi': r'[0-9a-f]{32}', 'sdk_archive_sha256': r'[0-9a-f]{64}',
+        'imagebuilder_archive_sha256': r'[0-9a-f]{64}',
+        'sdk_container': r'ghcr\.io/openwrt/sdk@sha256:[0-9a-f]{64}',
+        'imagebuilder_container': r'ghcr\.io/openwrt/imagebuilder@sha256:[0-9a-f]{64}',
+    }.items():
+        if not isinstance(section.get(key), str) or not re.fullmatch(pattern, section[key]):
+            raise ValueError('resolved OpenWrt field rejected: ' + key)
+    feeds = section.get('feeds')
+    if (not isinstance(feeds, dict) or set(feeds) != {'packages', 'luci'}
+            or any(not isinstance(value, str) or not re.fullmatch('[0-9a-f]{40}', value) for value in feeds.values())):
+        raise ValueError('resolved OpenWrt feed identities rejected')
+    epoch, kernel_release = section.get('source_date_epoch'), section.get('kernel_release', 1)
+    if (type(epoch) is not int or not 1704067200 <= epoch <= 2208988800
+            or type(kernel_release) is not int or not 1 <= kernel_release <= 999):
+        raise ValueError('resolved OpenWrt source date or kernel release rejected')
+    return section, hashlib.sha256(raw).hexdigest()
+
+
 def load_resolved_lock(project, output, source_commit=None):
     import json
     import re
-    from engine_releases import validate_selection, IntegrityError, version, Incompatible
-    from awg_release import REQUIRED
+    from engine_releases import validate_selection, IntegrityError, Incompatible
+    from awg_release import REQUIRED, awg_version
     path = output / 'resolved-versions.lock.json'
     if not path.is_file() or path.is_symlink():
         raise ValueError('verified per-build resolved engine lock required')
@@ -367,9 +409,25 @@ def load_resolved_lock(project, output, source_commit=None):
             raise ValueError('resolved source/contract digest invalid')
     if not re.fullmatch('[0-9a-f]{40}', record.get('source_commit', '')):
         raise ValueError('resolved source commit invalid')
-    for key in ['openwrt', 'runtime', 'actions', 'packages', 'remove_packages', 'engine_policy']:
+    for key in ['actions', 'packages', 'remove_packages', 'engine_policy']:
         if lock.get(key) != reference.get(key):
-            raise ValueError('resolved lock changed pinned platform/build dependency: ' + key)
+            raise ValueError('resolved lock changed checked-in build policy: ' + key)
+    policy = reference.get('engine_policy', {})
+    platform = reference['openwrt']
+    if policy.get('openwrt_selection') == 'official-current-stable':
+        platform, receipt_sha = load_openwrt_platform(platform, output, record['source_commit'], record['source_lock_sha256'])
+        if receipt_sha != record.get('platform_sha256'):
+            raise ValueError('resolved lock disagrees with OpenWrt platform receipt')
+    if lock['openwrt'] != platform:
+        raise ValueError('resolved lock changed the selected OpenWrt platform')
+    source_policy = reference['sing_box']
+    runtime = dict(reference['runtime'])
+    if policy.get('sing_box_selection') == 'official-stable-patched-source':
+        from sing_box_source import load_selected_pin
+        source_policy = load_selected_pin(source_policy, output / 'sing-box', record['source_commit'])
+        runtime['go_version'] = source_policy['go_version']
+    if lock['runtime'] != runtime:
+        raise ValueError('resolved runtime version or build compiler differs from the selected build')
     for key in ['integration_repository','integration_commit','luci_version']:
         if lock['awg'].get(key) != reference['awg'].get(key):
             raise ValueError('resolved AWG integration platform reference changed')
@@ -385,7 +443,7 @@ def load_resolved_lock(project, output, source_commit=None):
             validate_selection(name, item)
         except IntegrityError as error:
             raise ValueError('unsafe resolved native selection: ' + name) from error
-        baseline = reference['sing_box'] if name == 'sing_box' else reference['native'][name]
+        baseline = source_policy if name == 'sing_box' else reference['native'][name]
         dynamic = {'version','release_tag','archive','url','sha256'}
         if {k:v for k,v in selected.items() if k not in dynamic} != {k:v for k,v in baseline.items() if k not in dynamic}:
             raise ValueError('resolved native package/layout contract changed: ' + name)
@@ -424,7 +482,7 @@ def load_resolved_lock(project, output, source_commit=None):
     for field,name in [('module','awg_module'),('tools','awg_tools')]:
         item = components[name]
         try:
-            version(item.get('version'))
+            awg_version(item.get('version'))
             if item['version'].startswith('v') or item.get('tag_name', '').removeprefix('v') != item['version']:
                 raise ValueError('resolved AWG numeric version/tag mismatch')
         except Incompatible as error:

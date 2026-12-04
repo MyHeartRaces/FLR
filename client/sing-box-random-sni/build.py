@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 # Patch logic is shared with the CI firmware build (ci/sing_box_patch.py).
 sys.path.insert(0, str(HERE.parents[1] / 'ci'))
 import sing_box_patch  # noqa: E402
+from sing_box_source import load_selected_pin, manifest_digests, patch_source  # noqa: E402
 
 COMMIT = 'c005f35300ce76427dc285481ec5695f5b179cd2'
 SOURCE_SHA = '1c4d2b3bf261a8d98e1b026be0bbcddbcb3f53bbca77eb15e8f25f7d4e602e59'
@@ -31,25 +33,32 @@ def tree_sha(root):
     return sing_box_patch.tree_sha(root)
 
 
-def prepare(archive, workspace):
+def prepare(archive, workspace, pin=None):
+    source_sha = pin['source_sha256'] if pin else SOURCE_SHA
+    commit = pin['upstream_commit'] if pin else COMMIT
+    custom_version = pin['version'] if pin else VERSION
+    if archive.stat().st_size > sing_box_patch.MAX_ARCHIVE:
+        raise ValueError('source archive size bound')
     data = archive.read_bytes()
-    if sha(data) != SOURCE_SHA:
+    if sha(data) != source_sha:
         raise ValueError('source archive SHA256 mismatch')
-    patch = sing_box_patch.load_patch(HERE, COMMIT)
+    if pin is None:
+        patch = sing_box_patch.load_patch(HERE, commit)
     if workspace.exists():
         raise ValueError('build workspace must not already exist')
     workspace.mkdir(parents=True, mode=0o700)
     workspace.chmod(0o700)
     try:
-        root = sing_box_patch.extract_source(data, COMMIT, workspace)
+        root = sing_box_patch.extract_source(data, commit, workspace)
     except Exception:
         # Archive validation happens before any file is written; drop the empty dir.
         if not any(workspace.iterdir()):
             workspace.rmdir()
         raise
-    evidence = sing_box_patch.apply_patch(root, patch)
-    receipt = {'format':'flr-custom-client-build-v1', 'upstream_version':'1.14.4',
-               'custom_version':VERSION, 'source_commit':COMMIT, 'source_sha256':SOURCE_SHA,
+    evidence = patch_source(pin, root, HERE.parents[1]) if pin else sing_box_patch.apply_patch(root, patch)
+    receipt = {'format':'flr-custom-client-build-v1',
+               'upstream_version':pin['upstream_version'] if pin else '1.14.4',
+               'custom_version':custom_version, 'source_commit':commit, 'source_sha256':source_sha,
                'original_tree_sha256':evidence['original_tree_sha256'],
                'patch_manifest_sha256':evidence['manifest_sha256'],
                'payload_sha256':evidence['payload_sha256'],
@@ -162,6 +171,7 @@ def main():
     parser.add_argument('--workdir', type=Path, required=True)
     parser.add_argument('--go', type=Path)
     parser.add_argument('--module-cache', type=Path)
+    parser.add_argument('--selection-dir', type=Path, help='CI artifact directory containing selection.json')
     parser.add_argument('--targets', default='linux/arm64')
     parser.add_argument('--gocache', type=Path,
                         help='existing build cache to reuse instead of a fresh workdir/gocache')
@@ -169,8 +179,13 @@ def main():
     args = parser.parse_args()
     if not args.prepare_only and (not args.go or not args.module_cache):
         parser.error('--go and --module-cache are mandatory for an offline build')
-    root, receipt = prepare(args.archive.resolve(), args.workdir.resolve())
+    pin = None
+    if args.selection_dir:
+        reference = json.loads((HERE.parents[1]/'build/versions.lock.json').read_text())['sing_box']
+        pin = load_selected_pin(reference, args.selection_dir)
+    root, receipt = prepare(args.archive.resolve(), args.workdir.resolve(), pin)
     if not args.prepare_only:
+        dependencies = manifest_digests(root)
         go, cache = args.go.resolve(), args.module_cache.resolve()
         gocache = args.gocache.resolve() if args.gocache else args.workdir.resolve()/'gocache'
         env = {**os.environ, 'GOPROXY':'off','GOSUMDB':'off','GOTOOLCHAIN':'local',
@@ -182,8 +197,8 @@ def main():
         env.pop('GOARCH', None)
         env.pop('GOEXPERIMENT', None)
         version = run(go, root, env, ['version'], timeout=10).strip()
-        if not version.startswith('go version go1.26.8 '):
-            raise ValueError('exact existing Go 1.26.8 compiler required')
+        if not re.fullmatch(r'go version go[0-9]+\.[0-9]+\.[0-9]+ [a-z0-9]+/[a-z0-9]+', version):
+            raise ValueError('existing stable Go compiler required')
         receipt['go_version'] = version
         targets = []
         for target in args.targets.split(','):
@@ -198,16 +213,15 @@ def main():
         receipt['cgo_enabled'] = False
         for target in targets:
             system, arch = target.split('/')
-            out = args.workdir.resolve()/('sing-box-'+VERSION+'-'+system+'-'+arch)
+            version = receipt['custom_version']
+            out = args.workdir.resolve()/('sing-box-'+version+'-'+system+'-'+arch)
             build_env = {**env,'GOOS':system,'GOARCH':arch}
             run(go, root, build_env, ['build','-mod=readonly','-trimpath','-buildvcs=false','-tags',TAGS,
-                '-ldflags','-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version='+VERSION,
+                '-ldflags','-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version='+version,
                 '-o',str(out),'./cmd/sing-box'])
             receipt['artifacts'][target] = {'sha256':sha(out.read_bytes()),'size':out.stat().st_size,'filename':out.name}
-        for name, expected in [('go.mod','e5f23c00072adeee7285fabe8ea8dab9049ed8ae5e86fbf06b7a033b6126d24c'),
-                               ('go.sum','a93ea3b691cdfbba29d49ac63ed8352601306d89625e0abc87e41241434e8592')]:
-            if sha((root/name).read_bytes()) != expected:
-                raise ValueError('build changed pinned dependency manifest')
+        if manifest_digests(root) != dependencies:
+            raise ValueError('build changed dependency manifests')
         if tree_sha(root) != receipt['patched_tree_sha256']:
             raise ValueError('build changed patched source tree')
     (args.workdir/'receipt.json').write_text(json.dumps(receipt,indent=2,sort_keys=True)+'\n')

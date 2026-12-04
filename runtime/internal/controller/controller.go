@@ -132,9 +132,10 @@ type Controller struct {
 	renderedLAN    lan.LAN
 	renderProfiles func(map[string]contract.Class) error
 	broker         *dnsbroker.Broker
-	// basePolicy is the installed policy; policy is its view for appliedMode
-	// (Settings.RoutingMode). A reload marks the view dirty until publication.
+	// basePolicy serves Full proxy and legacy presets. tunnelPolicy is the
+	// separately persisted Tunnel profile. policy is the published view.
 	basePolicy               *policy.Policy
+	tunnelPolicy             *policy.Policy
 	appliedMode              string
 	routingDirty             bool
 	routingDNSHandoffPending bool // protected by adminMu
@@ -318,7 +319,7 @@ func (c *Controller) ClientView(client, name string) (dnsbroker.View, bool) {
 			class = profile
 			source = "device-profile"
 		case contract.Games:
-			if source != "vpn-required" && source != "direct-essential" {
+			if source != "vpn-required" && source != "direct-essential" && source != policy.CustomDirectSource {
 				class = contract.Games
 				source = "device-profile"
 			}
@@ -722,7 +723,7 @@ func (c *Controller) clearFailedAWGLocked(from *connection.Summary, next transpo
 // listener can use the controller without installing VPN guards or DNS redirects.
 func (c *Controller) startVPN() error {
 	mode := c.settings.EffectiveRoutingMode()
-	p := c.basePolicy.ForMode(mode)
+	p := c.viewForMode(mode)
 	c.continuityDeferred = p.Bypass()
 	if !c.continuityDeferred {
 		if e := c.startContinuity(); e != nil {
@@ -815,7 +816,7 @@ func (c *Controller) vpnBatch(p *policy.Policy, replace bool) (dataplane.Batch, 
 	return dataplane.Build(p, o)
 }
 
-func (c *Controller) Run(ctx context.Context, p *policy.Policy) error {
+func (c *Controller) Run(ctx context.Context, explicitPolicy *policy.Policy) error {
 	lock, settings, e := readOwnedSettings("/var/run/flr-runtime/controller.lock", ReadSettings)
 	if e != nil {
 		return e
@@ -830,11 +831,6 @@ func (c *Controller) Run(ctx context.Context, p *policy.Policy) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c.ctx = ctx
-	// The base is the installed policy plus the owner's custom rules
-	// (policy_api.go); routing API changes replace it while running.
-	c.basePolicy = c.withCustomRules(p, StateDir)
-	c.appliedMode = c.settings.EffectiveRoutingMode()
-	c.policy = c.basePolicy.ForMode(c.appliedMode)
 	c.stateDir = StateDir
 	c.historyPath = "/var/run/flr-runtime/history.json"
 	defer func() { cancel(); c.wan.Wait() }()
@@ -852,11 +848,35 @@ func (c *Controller) Run(ctx context.Context, p *policy.Policy) error {
 			return err
 		}
 		defer admin.Close()
-		return c.initializeAdmin(true)
+		if err = c.initializeAdmin(true); err != nil {
+			return err
+		}
+		if explicitPolicy != nil {
+			c.basePolicy = c.withCustomRules(explicitPolicy, StateDir)
+			return nil
+		}
+		base, report, err := c.routingProfile(policy.ModeSplit).loadRoutingPolicy()
+		if err != nil {
+			return err
+		}
+		c.basePolicy = base
+		if report.OverlayError != "" {
+			fmt.Fprintln(os.Stderr, report.OverlayError)
+		}
+		if report.CustomError != "" {
+			c.lastError = report.CustomError + "; custom routing rules ignored"
+		}
+		if err = c.prepareRoutingProfiles(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			c.tunnelPolicy = base.ForMode(policy.ModeFull)
+		}
+		return nil
 	}()
 	if e != nil {
 		return e
 	}
+	c.appliedMode = c.settings.EffectiveRoutingMode()
+	c.policy = c.viewForMode(c.appliedMode)
 	if e = c.recoverConnectionTest(ctx); e != nil {
 		return e
 	}
@@ -1057,7 +1077,7 @@ func (c *Controller) reconcileRoutingMode() {
 	if c.basePolicy == nil || (mode == c.appliedMode && !c.routingDirty && !c.routingDNSHandoffPending) {
 		return
 	}
-	view := c.basePolicy.ForMode(mode)
+	view := c.viewForMode(mode)
 	if c.continuityDeferred && !view.Bypass() {
 		if e := c.enableDeferredContinuity(); e != nil {
 			c.mu.Lock()

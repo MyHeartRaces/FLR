@@ -113,6 +113,8 @@ def main():
     shutil.copyfile(manifest, release / "image.manifest")
     shutil.copyfile(lock_path, release / "versions.lock.json")
     shutil.copyfile(output / "source-versions.lock.json", release / "source-versions.lock.json")
+    if "platform_sha256" in lock["engine_resolution"]:
+        shutil.copyfile(output / "openwrt-pins/platform.json", release / "openwrt-platform.json")
     shutil.copyfile(output / "sdk-report.json", release / "sdk-report.json")
     shutil.copyfile(output / "sdk-feeds.conf", release / "sdk-feeds.conf")
     shutil.copyfile(output / "build-info.json", release / "build-info.json")

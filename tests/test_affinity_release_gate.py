@@ -21,7 +21,7 @@ class AffinityReleaseGateTests(unittest.TestCase):
                      proxy_process_link_routes_unchanged=True, wan_leak=False, wan_guard_dropped_packets=2,
                      direct_default_with_vpn_down=True, explicit_vpn_blocked_with_vpn_down=True,
                      lan_reachable_with_vpn_down=True, tcp_udp_old_proxy_survived_mode_change=True,
-                     direct_ignores_vpn_and_device_rules=True,
+                     direct_ignores_vpn_and_device_rules=True, shared_dns_binding_timeouts_protect_tcp_udp=True,
                      direct_mode_wan_guard_dropped_packets=2,
                      production_anchor_nft_sha256='c'*64, anchored_tcp_udp_survived_carrier_retirement=True,
                      anchored_forward_guard_dropped_packets=2, anchored_output_guard_dropped_packets=2,
@@ -31,7 +31,7 @@ class AffinityReleaseGateTests(unittest.TestCase):
             with self.subTest(key=key):
                 record={**valid,key:value}
                 with self.assertRaises(ValueError): validate(record, 'a'*40)
-        for key, value in [('anchored_tcp_udp_survived_carrier_retirement',False), ('anchored_forward_guard_dropped_packets',1), ('anchored_output_guard_dropped_packets',True), ('production_anchor_nft_sha256',0)]:
+        for key, value in [('shared_dns_binding_timeouts_protect_tcp_udp', False), ('anchored_tcp_udp_survived_carrier_retirement',False), ('anchored_forward_guard_dropped_packets',1), ('anchored_output_guard_dropped_packets',True), ('production_anchor_nft_sha256',0)]:
             with self.subTest(key=key):
                 record = {**valid, key: value}
                 with self.assertRaises(ValueError): validate(record, 'a'*40)

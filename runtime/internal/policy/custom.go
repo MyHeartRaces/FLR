@@ -495,13 +495,12 @@ func (p *Policy) customDomain(name string) (Class, bool) {
 	return "", false
 }
 
-// customDecisionSource reports a custom decision under the list whose DNS
-// bindings take precedence in the dataplane (dns.MappingSet: required4 and
-// essential4 are matched before games and the other lists), so a custom rule
-// outranks the ruleset classes for addresses learned through DNS as well.
+// Use the required VPN binding for custom VPN domains. Custom Direct
+// domains have their own binding set so explicit exceptions also precede
+// imported VPN lists.
 func customDecisionSource(c Class) string {
 	if c == Direct {
-		return "direct-essential"
+		return CustomDirectSource
 	}
 	return "vpn-required"
 }

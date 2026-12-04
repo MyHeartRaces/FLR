@@ -76,7 +76,7 @@ func routingAdmin(t *testing.T) *Controller {
 // records what reaches the dataplane and the DNS broker.
 func liveRouting(t *testing.T, c *Controller) (*[]*policy.Policy, *classifierRecorder, *bool) {
 	t.Helper()
-	base, _, _, err := policy.LoadInstalledAt(c.overlayDir(), routingImageDir)
+	base, _, _, err := policy.LoadInstalledAt(c.routingProfile("").overlayDir(), routingImageDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestRoutingOverviewEntriesAndOverlayFallback(t *testing.T) {
 	if ov["source"] != "image" || ov["overlay_present"] != false || ov["mode"] != "split" || len(ov["rulesets"].([]any)) != len(policy.RulesetNames()) {
 		t.Fatalf("image overview: %v", ov)
 	}
-	writeRoutingPolicy(t, c.overlayDir(), "synthetic-overlay", overlayRulesets(2500))
+	writeRoutingPolicy(t, c.routingProfile("").overlayDir(), "synthetic-overlay", overlayRulesets(2500))
 	ov = mustRouting(t, c, "routing-policy", nil)
 	if ov["source"] != "overlay" || ov["policy"].(map[string]any)["status"] != "synthetic-overlay" || ov["overlay_error"] != "" {
 		t.Fatalf("overlay overview: %v", ov)
@@ -208,7 +208,7 @@ func TestRoutingOverviewEntriesAndOverlayFallback(t *testing.T) {
 		}
 	}
 	// A refused overlay falls back to the image policy and says why.
-	if err := os.WriteFile(filepath.Join(c.overlayDir(), "rulesets", "vpn-required.json"), []byte(`{"version":2,"rules":[]}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(c.routingProfile("").overlayDir(), "rulesets", "vpn-required.json"), []byte(`{"version":2,"rules":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ov = mustRouting(t, c, "routing-policy", nil)
@@ -284,7 +284,7 @@ func TestCustomRuleEditsApplyLiveWithoutRestart(t *testing.T) {
 	if _, err = routingCall(t, c, "routing-rule-delete", map[string]any{"revision": res["revision"], "id": direct["id"]}); err == nil {
 		t.Fatal("deleted twice")
 	}
-	info, err := os.Lstat(c.customRulesPath())
+	info, err := os.Lstat(c.routingProfile("").customRulesPath())
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("custom rules file: %v", err)
 	}
@@ -298,11 +298,11 @@ func TestCustomRuleEditsApplyLiveWithoutRestart(t *testing.T) {
 	}
 	// The startup path reads the same file.
 	restarted := New(c.settings)
-	base, _, _, _ := policy.LoadInstalledAt(c.overlayDir(), routingImageDir)
+	base, _, _, _ := policy.LoadInstalledAt(c.routingProfile("").overlayDir(), routingImageDir)
 	if class, source := restarted.withCustomRules(base, c.stateDir).DomainDecision("www.example.com"); class != contract.General || source != "vpn-required" {
 		t.Fatal("startup ignores custom rules")
 	}
-	if err = os.WriteFile(c.customRulesPath(), []byte(`{"format":"flr-custom-routing-rules","version":1,"rules":[{"id":"x","type":"cidr","value":"0.0.0.0/0","mode":"direct","enabled":true}]}`), 0600); err != nil {
+	if err = os.WriteFile(c.routingProfile("").customRulesPath(), []byte(`{"format":"flr-custom-routing-rules","version":1,"rules":[{"id":"x","type":"cidr","value":"0.0.0.0/0","mode":"direct","enabled":true}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if p := restarted.withCustomRules(base, c.stateDir); p.ClassifyIP(netip.MustParseAddr("203.0.113.9")) != contract.General || restarted.Status().LastError == "" {
@@ -377,7 +377,7 @@ func routingImport(t *testing.T, c *Controller, data []byte, sum string, chunk i
 
 func TestRoutingExportImportResetRestore(t *testing.T) {
 	c := routingAdmin(t)
-	writeRoutingPolicy(t, c.overlayDir(), "synthetic-overlay", overlayRulesets(2500))
+	writeRoutingPolicy(t, c.routingProfile("").overlayDir(), "synthetic-overlay", overlayRulesets(2500))
 	mustRouting(t, c, "routing-rule-add", map[string]any{"revision": revision(t, c), "rule": map[string]any{"value": "example.org", "mode": "vpn", "enabled": true}})
 	if _, err := routingCall(t, c, "routing-export", map[string]any{"offset": 10}); err == nil {
 		t.Fatal("later export chunk without checksum accepted")
@@ -416,13 +416,13 @@ func TestRoutingExportImportResetRestore(t *testing.T) {
 	if entries, _ := os.ReadDir(routingStagingRoot); len(entries) != 0 {
 		t.Fatal("staging not cleaned")
 	}
-	backup, err := os.ReadFile(filepath.Join(c.overlayBackupDir(), "policy.json"))
+	backup, err := os.ReadFile(filepath.Join(c.routingProfile("").overlayBackupDir(), "policy.json"))
 	if err != nil || !strings.Contains(string(backup), "synthetic-overlay") {
 		t.Fatal("previous overlay not kept")
 	}
 	// Refused imports change nothing.
-	before, _ := os.ReadFile(filepath.Join(c.overlayDir(), "policy.json"))
-	beforeRules, _ := os.ReadFile(c.customRulesPath())
+	before, _ := os.ReadFile(filepath.Join(c.routingProfile("").overlayDir(), "policy.json"))
+	beforeRules, _ := os.ReadFile(c.routingProfile("").customRulesPath())
 	missing := map[string]json.RawMessage{}
 	json.Unmarshal(changed, &missing)
 	var rulesets map[string]json.RawMessage
@@ -440,8 +440,8 @@ func TestRoutingExportImportResetRestore(t *testing.T) {
 	if _, err = routingImport(t, c, changed, strings.Repeat("0", 64), 20000); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("checksum: %v", err)
 	}
-	after, _ := os.ReadFile(filepath.Join(c.overlayDir(), "policy.json"))
-	afterRules, _ := os.ReadFile(c.customRulesPath())
+	after, _ := os.ReadFile(filepath.Join(c.routingProfile("").overlayDir(), "policy.json"))
+	afterRules, _ := os.ReadFile(c.routingProfile("").customRulesPath())
 	if string(before) != string(after) || string(beforeRules) != string(afterRules) {
 		t.Fatal("refused import changed the configuration")
 	}
@@ -491,7 +491,7 @@ func TestRoutingExportImportResetRestore(t *testing.T) {
 		t.Fatal("restored overlay not live")
 	}
 	var noBackup *os.PathError
-	if _, err = os.Stat(c.overlayBackupDir()); !errors.As(err, &noBackup) {
+	if _, err = os.Stat(c.routingProfile("").overlayBackupDir()); !errors.As(err, &noBackup) {
 		t.Fatal("restore without a previous overlay must leave no backup")
 	}
 }

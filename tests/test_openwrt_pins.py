@@ -1,9 +1,19 @@
 """Offline coverage for ci/resolve-openwrt-pins.py parsing and lock assembly."""
+from contextlib import ExitStack
 import importlib.util
+import hashlib
+import io
+import json
+import os
 from pathlib import Path
+import sys
+import tempfile
 import unittest
-
+from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'ci'))
+from engine_releases import IntegrityError
+
 SPEC = importlib.util.spec_from_file_location('openwrt_pins', ROOT / 'ci/resolve-openwrt-pins.py')
 pins = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pins)
@@ -110,6 +120,102 @@ class Assembly(unittest.TestCase):
         moved = dict(same, kernel_abi='9' * 32)
         self.assertEqual(pins.compare_official(self.PREVIOUS, moved), ['kernel_abi'])
         self.assertEqual(pins.compare_official(self.PREVIOUS, dict(same, kernel_release=2)), ['kernel_release'])
+
+
+class LatestPlatform(unittest.TestCase):
+    SOURCE_COMMIT = 'f' * 40
+    SDK_DIGEST = 'ghcr.io/openwrt/sdk@sha256:' + '3' * 64
+    IMAGEBUILDER_DIGEST = 'ghcr.io/openwrt/imagebuilder@sha256:' + '4' * 64
+
+    def setUp(self):
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        directory = Path(contexts.enter_context(tempfile.TemporaryDirectory()))
+        self.lock = directory / 'source.json'
+        self.output = directory / 'output'
+        self.lock.write_text(json.dumps({'openwrt': Assembly.PREVIOUS}, indent=4) + '\n')
+        self.argv = ['--latest', '--lock', str(self.lock), '--out', str(self.output)]
+        self.profiles = {
+            'target': 'mediatek/filogic', 'arch_packages': 'aarch64_cortex-a53',
+            'version_number': '25.12.6',
+            'profiles': {'glinet_gl-mt6000': {'supported_devices': ['glinet,gl-mt6000']}},
+        }
+        target_url = 'https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/'
+        self.files = {
+            'https://downloads.openwrt.org/.versions.json': '{"stable_version":"25.12.6","upcoming_version":"26.06.0-rc2"}',
+            target_url + 'sha256sums': SUMS,
+            target_url + 'feeds.buildinfo': FEEDS,
+            target_url + 'openwrt-25.12.6-mediatek-filogic.manifest': MANIFEST,
+            target_url + 'version.buildinfo': 'r33311-981c978eff',
+        }
+        self.profile_url = target_url + 'profiles.json'
+        self.sdk_feeds = FEEDS
+        contexts.enter_context(patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'GITHUB_SHA': self.SOURCE_COMMIT}))
+        contexts.enter_context(patch('platform.system', return_value='Linux'))
+        contexts.enter_context(patch('platform.machine', return_value='x86_64'))
+        contexts.enter_context(patch.object(pins, 'http_text', side_effect=self.fetch))
+        contexts.enter_context(patch.object(pins, 'docker', side_effect=self.docker))
+
+    def fetch(self, url, token=None):
+        if url == self.profile_url:
+            return json.dumps(self.profiles)
+        return self.files[url]
+
+    def docker(self, *args, **kwargs):
+        if args[0] == 'pull':
+            return ''
+        if args[0] == 'image':
+            if '/sdk:' in args[-1]:
+                return json.dumps([self.SDK_DIGEST])
+            return json.dumps([self.IMAGEBUILDER_DIGEST])
+        if args[0] == 'run':
+            return self.sdk_feeds + '\n===\n1792273538\n'
+        self.fail(f'unexpected Docker invocation: {args}')
+
+    def test_latest_writes_platform_receipt_for_official_stable_release(self):
+        with patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(pins.main(self.argv), 0)
+        receipt = json.loads((self.output / 'platform.json').read_text())
+        self.assertEqual(receipt, {
+            'format': 'flr-openwrt-platform-v1',
+            'source_commit': self.SOURCE_COMMIT,
+            'source_lock_sha256': hashlib.sha256(self.lock.read_bytes()).hexdigest(),
+            'openwrt': {
+                **Assembly.PREVIOUS,
+                'version': '25.12.6', 'kernel': '6.12.112',
+                'kernel_abi': '0123456789abcdef0123456789abcdef', 'source_date_epoch': 1792273538,
+                'sdk_archive_sha256': '1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e',
+                'imagebuilder_archive_sha256': '8ce0da1e2fb3d0454ebeb1e3df5705f2145e09ffe6f00d5077c18369719daf83',
+                'sdk_container': self.SDK_DIGEST, 'imagebuilder_container': self.IMAGEBUILDER_DIGEST,
+                'feeds': {'packages': 'a' * 40, 'luci': 'b' * 40},
+            },
+        })
+
+    def test_latest_requires_ci_before_network_access(self):
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'false'}), \
+             patch.object(pins, 'http_text', side_effect=AssertionError('unexpected network request')):
+            with self.assertRaisesRegex(IntegrityError, 'Linux AMD64 CI'):
+                pins.main(self.argv)
+        self.assertFalse(self.output.exists())
+
+    def test_latest_rejects_prerelease_metadata(self):
+        self.files['https://downloads.openwrt.org/.versions.json'] = '{"stable_version":"26.06.0-rc2"}'
+        with self.assertRaisesRegex(ValueError, 'stable_version'):
+            pins.main(self.argv)
+        self.assertFalse((self.output / 'platform.json').exists())
+
+    def test_latest_requires_expected_device_and_architecture(self):
+        for field, invalid in [('profiles', {}), ('arch_packages', 'aarch64_generic')]:
+            with self.subTest(field=field), patch.dict(self.profiles, {field: invalid}):
+                with self.assertRaisesRegex(ValueError, 'profiles.json'):
+                    pins.main(self.argv)
+                self.assertFalse((self.output / 'platform.json').exists())
+
+    def test_latest_rejects_sdk_feed_drift(self):
+        self.sdk_feeds = self.sdk_feeds.replace('a' * 40, 'c' * 40)
+        with self.assertRaisesRegex(ValueError, 'feeds.conf.default disagrees'):
+            pins.main(self.argv)
+        self.assertFalse((self.output / 'platform.json').exists())
 
 
 if __name__ == '__main__':

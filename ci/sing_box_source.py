@@ -1,12 +1,14 @@
-"""Pinned minimal engine provenance. No download/build runs during imports."""
+"""Version selection and provenance for the FLR-patched sing-box builds."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import tarfile
 
 from engine_compat import require_ci
+from engine_releases import IntegrityError
 from buildlib import check_elf, check_sing_box_capabilities, check_sing_box_markers, check_sing_box_host_identity, go_build_info
 import sing_box_patch
 
@@ -36,6 +38,11 @@ REQUIRED={'with_quic','with_wireguard','with_utls'}
 ALLOWED=REQUIRED|{'with_gvisor'}
 TARGETS={'linux/amd64','linux/arm64'}
 HEX64='[0-9a-f]{64}'
+HEX40='[0-9a-f]{40}'
+STABLE_VERSION = r'[0-9]+\.[0-9]+\.[0-9]+'
+UPSTREAM_REPO = 'SagerNet/sing-box'
+OFFICIAL_PACKAGING = 'official-stable-source-build'
+SELECTION_FORMAT = 'flr-sing-box-selection-v1'
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 
@@ -47,9 +54,24 @@ def package_version(version):
 
 def validate_pin(pin):
  if not isinstance(pin,dict):raise ValueError('source pin object required')
- if package_version(VERSION)!=PACKAGE_VERSION:raise ValueError('internal package version mapping inconsistent')
- expected={'version':VERSION,'package_version':PACKAGE_VERSION,'upstream_version':UPSTREAM_VERSION,'asset_kind':'source-build','packaging':'pinned-source-build','upstream_commit':COMMIT,'source_url':'https://codeload.github.com/SagerNet/sing-box/tar.gz/'+COMMIT,'source_sha256':SOURCE_SHA,'patch':PATCH,'capabilities':CAPABILITIES,'go_version':'1.26.8','cgo_enabled':False}
- if any(pin.get(key)!=value for key,value in expected.items()):raise ValueError('minimal sing-box source/build pin mismatch')
+ if pin.get('packaging') == OFFICIAL_PACKAGING:
+  upstream, commit, patch = pin.get('upstream_version', ''), pin.get('upstream_commit', ''), pin.get('patch')
+  if (not re.fullmatch(STABLE_VERSION, upstream) or pin.get('upstream_tag') != 'v'+upstream
+      or pin.get('version') != upstream + '-flr-random-sni.1'
+      or pin.get('package_version') != package_version(pin.get('version'))
+      or not re.fullmatch(HEX40,commit) or not re.fullmatch(HEX40,pin.get('upstream_tree',''))
+      or pin.get('source_url') != source_url(commit) or not re.fullmatch(HEX64,pin.get('source_sha256',''))
+      or not re.fullmatch(STABLE_VERSION,pin.get('go_version',''))):
+   raise ValueError('official sing-box source identity rejected')
+  if (not isinstance(patch,dict) or patch.get('directory') != PATCH['directory']
+      or any(not re.fullmatch(HEX64,patch.get(key,'')) for key in ('manifest_sha256','original_tree_sha256','patched_tree_sha256'))):
+   raise ValueError('official sing-box patch evidence rejected')
+ else:
+  # Historical receipts can still be checked against their audited recipe.
+  expected={'version':VERSION,'package_version':PACKAGE_VERSION,'upstream_version':UPSTREAM_VERSION,'asset_kind':'source-build','packaging':'pinned-source-build','upstream_commit':COMMIT,'source_url':source_url(COMMIT),'source_sha256':SOURCE_SHA,'patch':PATCH,'capabilities':CAPABILITIES,'go_version':'1.26.8','cgo_enabled':False}
+  if any(pin.get(key)!=value for key,value in expected.items()):raise ValueError('minimal sing-box source/build pin mismatch')
+ if pin.get('asset_kind') != 'source-build' or pin.get('capabilities') != CAPABILITIES:
+  raise ValueError('required sing-box capabilities missing')
  for key in ('go_mod_sha256','go_sum_sha256'):
   if key in pin and (not isinstance(pin[key],str) or not re.fullmatch(HEX64,pin[key])):raise ValueError('optional dependency manifest pin malformed')
  tags=pin.get('tags')
@@ -57,10 +79,96 @@ def validate_pin(pin):
  if pin.get('cgo_enabled') is not False:raise ValueError('CGO must be disabled')
  return pin
 
+def source_url(commit):
+ return 'https://codeload.github.com/' + UPSTREAM_REPO + '/tar.gz/' + commit
+
+def resolve_latest_source(api):
+ """Resolve GitHub's official stable release to an immutable commit and tree."""
+ release = api.json(UPSTREAM_REPO + '/releases/latest')
+ tag = release.get('tag_name', '') if isinstance(release, dict) else ''
+ if (not re.fullmatch('v'+STABLE_VERSION, tag) or release.get('draft') is not False
+     or release.get('prerelease') is not False):
+  raise IntegrityError('official stable sing-box release unavailable')
+ result = api.json(UPSTREAM_REPO + '/commits/' + tag)
+ commit = result.get('sha', '')
+ tree_id = result.get('commit', {}).get('tree', {}).get('sha', '')
+ if not re.fullmatch(HEX40,commit) or not re.fullmatch(HEX40,tree_id):
+  raise IntegrityError('official sing-box commit or source tree missing')
+ tree = api.json(UPSTREAM_REPO + '/git/trees/' + tree_id + '?recursive=1')
+ return {'upstream_tag':tag,'upstream_version':tag[1:],'upstream_commit':commit,
+         'upstream_tree':tree_id,'source_url':source_url(commit)}, tree
+
+def verify_official_tree(root, tree, tree_id):
+ """Check downloaded files against the Git blob hashes for the selected tag."""
+ entries = tree.get('tree')
+ if (tree.get('sha') != tree_id or tree.get('truncated') is not False
+     or not isinstance(entries,list) or not 0 < len(entries) <= sing_box_patch.MAX_MEMBERS):
+  raise IntegrityError('official sing-box Git tree identity or size invalid')
+ expected = {}
+ for entry in entries:
+  # GitHub's archives omit submodule contents. Any unexpected files
+  # beneath a gitlink still fail the complete file-tree comparison.
+  if (entry.get('type'), entry.get('mode')) in (('tree','040000'),('commit','160000')):
+   continue
+  path, blob = entry.get('path'), entry.get('sha','')
+  if (entry.get('type') != 'blob' or entry.get('mode') not in ('100644','100755')
+      or not isinstance(path,str) or path in expected or not re.fullmatch(HEX40,blob)):
+   raise IntegrityError('unsupported file in official sing-box tree')
+  expected[path] = blob
+ actual = {}
+ root = Path(root)
+ for path in root.rglob('*'):
+  if path.is_file():
+   data = path.read_bytes()
+   actual[path.relative_to(root).as_posix()] = hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+ if actual != expected:
+  raise IntegrityError('sing-box archive files do not match the official Git tree')
+
+def prepare_latest_source(api, reference, go_version, workspace, project):
+ """Verify the release bytes, then apply the local patch at its checked anchors."""
+ identity, tree = resolve_latest_source(api)
+ data = api.read(identity['source_url'], sing_box_patch.MAX_ARCHIVE)
+ root = sing_box_patch.extract_source(data, identity['upstream_commit'], workspace)
+ verify_official_tree(root, tree, identity['upstream_tree'])
+ patch_directory = reference['patch']['directory']
+ patch = sing_box_patch.load_patch(Path(project)/patch_directory)
+ if patch['manifest_sha256'] != reference['patch']['manifest_sha256']:
+  raise IntegrityError('checked-in sing-box patch manifest digest mismatch')
+ evidence = sing_box_patch.apply_patch(root, patch, exact_inputs=False)
+ version = identity['upstream_version'] + '-flr-random-sni.1'
+ pin = {
+  **identity, 'version':version, 'package_version':package_version(version),
+  'asset_kind':'source-build', 'packaging':OFFICIAL_PACKAGING, 'source_sha256':digest(data),
+  'go_version':go_version, 'tags':reference['tags'], 'capabilities':reference['capabilities'],
+  'cgo_enabled':False, 'patch':{'directory':patch_directory, **{key:evidence[key] for key in
+    ('manifest_sha256','original_tree_sha256','patched_tree_sha256')}},
+ }
+ return validate_pin(pin), root, evidence
+
+def load_selected_pin(reference, folder, source_commit=None):
+ """Bind downstream validation to this run's source and checked-in patch policy."""
+ path = Path(folder) / 'selection.json'
+ if path.is_symlink() or not path.is_file() or path.stat().st_size > 32768:
+  raise ValueError('current sing-box selection receipt required')
+ selection = json.loads(path.read_text())
+ if (not isinstance(selection,dict) or selection.get('format') != SELECTION_FORMAT
+     or not re.fullmatch(HEX40,selection.get('source_commit',''))
+     or (source_commit is not None and source_commit != selection['source_commit'])):
+  raise ValueError('sing-box selection belongs to a different source snapshot')
+ pin = validate_pin(selection.get('source_pin'))
+ if (pin.get('packaging') != OFFICIAL_PACKAGING
+     or pin['tags'] != reference.get('tags')
+     or pin['capabilities'] != reference.get('capabilities')
+     or any(pin['patch'][key] != reference['patch'][key] for key in ('directory','manifest_sha256'))):
+  raise ValueError('sing-box selection violates the checked-in patch policy')
+ return pin
+
 def validate_receipt(pin,receipt,payloads=None):
  validate_pin(pin)
  if not isinstance(receipt,dict):raise ValueError('source receipt object required')
  expected={'version':1,'asset_kind':'source-build','upstream_version':pin['upstream_version'],'custom_version':pin['version'],'upstream_commit':pin['upstream_commit'],'source_url':pin['source_url'],'source_sha256':pin['source_sha256'],'go_version':pin['go_version'],'tags':pin['tags'],'capabilities':pin['capabilities'],'cgo_enabled':False,'hardware_tested':False,'end_to_end_tested':False}
+ if pin['packaging'] == OFFICIAL_PACKAGING:
+  expected.update(upstream_tag=pin['upstream_tag'],upstream_tree=pin['upstream_tree'])
  if any(receipt.get(k)!=v for k,v in expected.items()):raise ValueError('source build receipt pin mismatch')
  for key in ('go_mod_sha256','go_sum_sha256'):
   # Derived from the verified archive when the pin does not carry the digest.
@@ -98,11 +206,12 @@ def unpack_source(pin,data,directory):
 
 def patch_source(pin,root,project):
  """Apply the verified FLR patch; every digest in the pin must match."""
- patch=sing_box_patch.load_patch(Path(project)/pin['patch']['directory'],pin['upstream_commit'])
+ exact_inputs = pin['packaging'] != OFFICIAL_PACKAGING
+ patch=sing_box_patch.load_patch(Path(project)/pin['patch']['directory'],pin['upstream_commit'] if exact_inputs else None)
  if patch['manifest_sha256']!=pin['patch']['manifest_sha256']:raise ValueError('patch manifest SHA256 mismatch')
  # Refuse to edit anything but the exact pinned upstream tree.
  if sing_box_patch.tree_sha(root)!=pin['patch']['original_tree_sha256']:raise ValueError('original source tree SHA256 mismatch')
- evidence=sing_box_patch.apply_patch(root,patch)
+ evidence=sing_box_patch.apply_patch(root,patch,exact_inputs=exact_inputs)
  if evidence['original_tree_sha256']!=pin['patch']['original_tree_sha256']:raise ValueError('original source tree SHA256 mismatch')
  if evidence['patched_tree_sha256']!=pin['patch']['patched_tree_sha256']:raise ValueError('patched source tree SHA256 mismatch')
  return evidence

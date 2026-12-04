@@ -32,12 +32,12 @@ def tree_sha(root):
     return sha(''.join(lines).encode())
 
 
-def load_patch(patch_dir, source_commit):
+def load_patch(patch_dir, source_commit=None):
     """Read patch.json and every payload; verify payload digests. No mutation."""
     patch_dir = Path(patch_dir)
     manifest_data = (patch_dir / 'patch.json').read_bytes()
     manifest = json.loads(manifest_data)
-    if manifest['source_commit'] != source_commit:
+    if source_commit is not None and manifest['source_commit'] != source_commit:
         raise ValueError('patch source revision mismatch')
     payloads = {}
     for item in manifest['payloads']:
@@ -87,7 +87,7 @@ def extract_source(data, source_commit, workspace):
     return workspace / prefix
 
 
-def apply_patch(root, patch):
+def apply_patch(root, patch, *, exact_inputs=True):
     """Apply edits and payloads to an extracted tree; return the evidence chain."""
     root = Path(root)
     original_tree_sha = tree_sha(root)
@@ -96,7 +96,7 @@ def apply_patch(root, patch):
         if not path.is_file() or path.is_symlink():
             raise ValueError('patch target missing: ' + edit['file'])
         original = path.read_bytes()
-        if sha(original) != edit['before_sha256']:
+        if exact_inputs and sha(original) != edit['before_sha256']:
             raise ValueError('patch input digest mismatch: ' + edit['file'])
         text = original.decode()
         for replacement in edit['replacements']:

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from engine_compat import NativeContracts, require_ci
-from sing_box_source import validate_pin, validate_host_binary
+from sing_box_source import load_selected_pin, validate_host_binary
 
 
 def main():
@@ -15,7 +15,8 @@ def main():
     spec = importlib.util.spec_from_file_location('flr_resolve_engines', project / 'ci/resolve-engines.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    pin = validate_pin(json.loads((project / 'build/versions.lock.json').read_text())['sing_box'])
+    reference = json.loads((project / 'build/versions.lock.json').read_text())['sing_box']
+    pin = load_selected_pin(reference, project / 'out/sing-box', os.environ['GITHUB_SHA'])
     contracts = NativeContracts(project / 'out/engine-contracts', project / 'out/engine-validation')
     item = module.resolve_source_engine(pin, contracts, project / 'out/sing-box')
     # The matching AMD64 binary must report the pinned version and FLR capabilities,

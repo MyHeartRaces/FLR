@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MyHeartRaces/FLR/runtime/internal/contract"
+	"github.com/MyHeartRaces/FLR/runtime/internal/dataplane"
 	"github.com/MyHeartRaces/FLR/runtime/internal/policy"
 	mdns "github.com/miekg/dns"
 )
@@ -157,5 +160,179 @@ func TestRoutingModeReclassifiesBindingsBothWays(t *testing.T) {
 	}
 	if v, ok := split("printer.lan", View{}, bank); ok || v.Class == contract.Local {
 		t.Fatal("local names get no binding")
+	}
+}
+
+func tunnelWithDirectDomainException(t *testing.T) *policy.Policy {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "rulesets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"format":"flint2-home-vpn-routing-policy","version":3,"default_class":"vpn-general"}`
+	if err := os.WriteFile(filepath.Join(dir, "policy.json"), []byte(meta), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range policy.RulesetNames() {
+		raw := `{"version":3,"rules":[]}`
+		switch name {
+		case "vpn-required":
+			raw = `{"version":3,"rules":[{"domain_suffix":["vpn.example.org"],"ip_cidr":["203.0.113.0/24"]}]}`
+		case "local-domains":
+			raw = `{"version":3,"rules":[{"domain_suffix":["lan"]}]}`
+		}
+		if err := os.WriteFile(filepath.Join(dir, "rulesets", name+".json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base, err := policy.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := policy.EmptyCustomRules()
+	rules.Rules = []policy.CustomRule{{ID: "except", Type: policy.RuleDomain, Value: "exception.example.org", Mode: policy.RuleDirect, Enabled: true}}
+	return base.WithCustom(rules).ForTunnelProfile()
+}
+
+func TestTunnelDirectDomainExceptionPrecedesImportedVPNAddresses(t *testing.T) {
+	tunnel := tunnelWithDirectDomainException(t)
+	batch, err := dataplane.Build(tunnel, dataplane.Options{
+		WAN: "eth1", LAN: "br-lan", DNSPort: "1054",
+		Selection: contract.Selection{General: contract.AWG, Games: contract.AWG},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr("203.0.113.10")
+	if tunnel.ClassifyIP(ip) != policy.General {
+		t.Fatal("the test address must match the imported VPN subnet")
+	}
+	v, ok := ClassifierFor(tunnel)("exception.example.org", View{}, ip)
+	if !ok || v.Class != contract.Direct {
+		t.Fatalf("exception resolved to %v", v)
+	}
+	set := mappingSet(v)
+	direct := strings.Index(batch.Nft, "ip daddr @"+set+" ")
+	required := strings.Index(batch.Nft, "ip daddr @required_static4 ")
+	if direct < 0 || required < 0 || direct >= required {
+		t.Fatalf("exception set %s must be checked before imported VPN addresses", set)
+	}
+}
+
+func TestDirectDomainExceptionRequiresAddressLookup(t *testing.T) {
+	tunnel := tunnelWithDirectDomainException(t)
+	const name = "exception.example.org."
+	var batch string
+	writer := NewKernelMappings()
+	writer.apply = func(req string) error { batch = req; return nil }
+	b := New(tunnel, StaticRoute{Channel: contract.AWG}, writer)
+	for _, test := range []struct {
+		label, name, answer string
+		qtype               uint16
+		view                View
+		wantAnswer          bool
+	}{
+		{label: "explicit HTTPS", name: name, qtype: mdns.TypeHTTPS, answer: "HTTPS 1 . ipv4hint=203.0.113.10"},
+		{label: "explicit SVCB", name: name, qtype: mdns.TypeSVCB, answer: "SVCB 1 . ipv4hint=203.0.113.10"},
+		{label: "ordinary Direct", name: "ordinary.example.org.", qtype: mdns.TypeHTTPS, answer: "HTTPS 1 . ipv4hint=203.0.113.10", wantAnswer: true},
+		{label: "local name", name: "router.lan.", qtype: mdns.TypeHTTPS, answer: "HTTPS 1 . ipv4hint=203.0.113.10", view: View{ID: "local", Class: contract.Local, Generation: 1}, wantAnswer: true},
+		{label: "device override", name: name, qtype: mdns.TypeHTTPS, answer: "HTTPS 1 . ipv4hint=203.0.113.10", view: View{ID: "device", Class: contract.General, Generation: 1, Source: "device-profile"}, wantAnswer: true},
+		{label: "direct session", name: name, qtype: mdns.TypeSVCB, answer: "SVCB 1 . ipv4hint=203.0.113.10", view: View{ID: "session:test", Class: contract.Direct, Generation: 1}, wantAnswer: true},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			q := new(mdns.Msg).SetQuestion(test.name, test.qtype)
+			answer := new(mdns.Msg).SetReply(q)
+			answer.Answer = []mdns.RR{rr(test.name + " 240 IN " + test.answer)}
+			cacheView := test.view
+			if cacheView.ID == "" {
+				cacheView = View{ID: "direct", Generation: 1}
+			}
+			b.cache.Put(cacheView, q, answer, time.Now())
+			reply, err := b.Resolve(context.Background(), q, test.view)
+			if err != nil || reply.Rcode != mdns.RcodeSuccess || (len(reply.Answer) != 0) != test.wantAnswer {
+				t.Fatalf("got %v with %v, want answer=%v", reply, err, test.wantAnswer)
+			}
+		})
+	}
+	if batch != "" {
+		t.Fatalf("the service queries must not publish IPv4 routes: %s", batch)
+	}
+	q := new(mdns.Msg).SetQuestion(name, mdns.TypeA)
+	answer := new(mdns.Msg).SetReply(q)
+	answer.Answer = []mdns.RR{rr(name + " 240 IN A 203.0.113.10")}
+	b.cache.Put(View{ID: "direct", Generation: 1}, q, answer, time.Now())
+	reply, err := b.Resolve(context.Background(), q, View{})
+	if err != nil || len(reply.Answer) != 1 || !strings.Contains(batch, "custom_direct_dns4 { 203.0.113.10 timeout ") {
+		t.Fatalf("the A reply did not install its Direct routing exception: %v %v\n%s", reply, err, batch)
+	}
+}
+
+func TestDirectDomainExceptionFollowsFilteredAddressLookup(t *testing.T) {
+	const name, target = "exception.example.org.", "target.example.org."
+	for _, test := range []struct {
+		label, from, to, cache, set string
+	}{
+		{label: "exception at the queried name", from: name, to: target, cache: "direct", set: "custom_direct_dns4"},
+		{label: "exception at the target", from: target, to: name, cache: "direct", set: "custom_direct_dns4"},
+		{label: "VPN at the target", from: name, to: "vpn.example.org.", cache: "general", set: "required4"},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			f, err := ParseFilter(encodeFilter("0123456789abcdef", nil, nil, nil, nil, map[string]string{normalizeName(test.from): test.to}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var batch string
+			writer := NewKernelMappings()
+			writer.apply = func(req string) error { batch = req; return nil }
+			b := New(tunnelWithDirectDomainException(t), StaticRoute{Channel: contract.AWG}, writer)
+			b.SetFilter(f)
+			q := new(mdns.Msg).SetQuestion(test.from, mdns.TypeCNAME)
+			if reply, err := b.ResolveClient(context.Background(), q, View{}); err != nil || len(reply.Answer) != 0 {
+				t.Errorf("the filter exposed an alias before its address was bound: %v %v", reply, err)
+			}
+			q.SetQuestion(test.to, mdns.TypeA)
+			answer := new(mdns.Msg).SetReply(q)
+			answer.Answer = []mdns.RR{rr(test.to + " 240 IN A 203.0.113.10")}
+			b.cache.Put(View{ID: test.cache, Generation: 1}, q, answer, time.Now())
+			q.SetQuestion(test.from, mdns.TypeA)
+			reply, err := b.ResolveClient(context.Background(), q, View{})
+			if err != nil || len(reply.Answer) != 2 || !strings.Contains(batch, test.set+" { 203.0.113.10 timeout ") {
+				t.Fatalf("the rewritten A reply did not install %s: %v %v\n%s", test.set, reply, err, batch)
+			}
+		})
+	}
+}
+
+func TestDirectExceptionLifetimeAndSharedVPNBinding(t *testing.T) {
+	now := time.Now()
+	ip := netip.MustParseAddr("203.0.113.10")
+	ordinary := View{ID: "direct", Class: contract.Direct}
+	exception := View{ID: "direct", Class: contract.Direct, Source: policy.CustomDirectSource}
+	vpn := View{ID: "general", Class: contract.General, Source: "vpn-required"}
+	exceptionTarget := mappingTarget{IP: ip, Set: "custom_direct_dns4"}
+	vpnTarget := mappingTarget{IP: ip, Set: "required4"}
+	ordinaryTarget := mappingTarget{IP: ip, Set: "direct_domains4"}
+	for _, reverse := range []bool{false, true} {
+		s := NewBindings()
+		if reverse {
+			s.Replace(now, exception, "exception.example.org", []AddressTTL{{IP: ip, TTL: time.Minute}})
+		}
+		s.Replace(now, ordinary, "ordinary.example.org", []AddressTTL{{IP: ip, TTL: time.Hour}})
+		if !reverse {
+			s.Replace(now, exception, "exception.example.org", []AddressTTL{{IP: ip, TTL: time.Minute}})
+		}
+		got := s.Snapshot(now)[exceptionTarget]
+		if !got.Equal(now.Add(time.Minute)) {
+			t.Fatalf("ordinary answer changed the explicit exception: %+v", got)
+		}
+		s.Replace(now, vpn, "protected.example.org", []AddressTTL{{IP: ip, TTL: time.Minute}})
+		live := s.Snapshot(now)
+		if !live[vpnTarget].Equal(now.Add(time.Minute)) || !live[exceptionTarget].Equal(now.Add(time.Minute)) {
+			t.Fatalf("missing an issued answer for the shared address: %+v", live)
+		}
+		left := s.Snapshot(now.Add(2 * time.Minute))
+		if len(left) != 1 || !left[ordinaryTarget].Equal(now.Add(time.Hour)) {
+			t.Fatalf("ordinary Direct binding could not resume after expiry: %+v", left)
+		}
 	}
 }

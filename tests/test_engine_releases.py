@@ -107,6 +107,8 @@ class ResolvedLockPayloadGate(unittest.TestCase):
         reference=json.loads((Path(__file__).resolve().parents[1]/'build/versions.lock.json').read_text())
         # This fixture deliberately tests the historical official-release layout.
         reference['sing_box']={'version':'1.14.2','packaging':'official-prebuilt-release','libc':'musl'}
+        reference['engine_policy'].pop('openwrt_selection', None)
+        reference['engine_policy'].pop('sing_box_selection', None)
         source=json.dumps(reference).encode();(self.root/'build/versions.lock.json').write_bytes(source)
         self.lock=copy.deepcopy(reference)
         components={}

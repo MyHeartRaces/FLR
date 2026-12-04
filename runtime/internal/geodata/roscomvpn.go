@@ -312,7 +312,7 @@ var Reasons = map[string]string{
 	"global_proxy":          "FLR keeps the selected routing mode. Choose Tunnel to send unlisted destinations through the ISP while retaining VPN rules",
 	"note_bare_keywords":    "%s bare entries were imported as substring (keyword) matches, as Xray matches them; write domain:example.com for a domain and its subdomains",
 	"note_proxyip_wins":     "an address in ProxyIp goes through the VPN even when its name is in DirectSites (FLR matches address sets before name-derived direct sets)",
-	"note_split_only":       "DirectSites and DirectIp take effect in Full proxy (split)",
+	"note_split_only":       "DirectSites and DirectIp become direct rules in the selected routing profile",
 	"note_duplicate_refs":   "%s repeated category references were expanded once",
 	"note_attribute_filter": "attribute filters follow Xray: geosite:name@attr keeps domains with the attribute key attr; a leading ! is part of the key",
 }

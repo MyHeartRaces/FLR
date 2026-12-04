@@ -537,25 +537,30 @@ the sysupgrade keep list. Design: `docs/ENGINE-UPDATES.md`. The procd instance
 
 ### Routing policy overlay
 
-The image ships a neutral policy (`/usr/share/flint-vpn/policy`): local
-destinations stay local, everything else goes through the VPN. A private
-policy with the same layout at `/etc/flr-runtime/policy` (kept across
-sysupgrade; see `policy/README.md`) is used instead when it loads cleanly. A
-broken overlay is reported on stderr at start and the image policy is used,
-so a bad list never stops the router. The policy is read when the controller
-starts and again by the routing API operations below (`routing-apply` after
-installing an overlay by hand applies it without a restart).
+Full proxy reads `/etc/flr-runtime/policy`. Tunnel reads
+`/etc/flr-runtime/routing-tunnel/policy`. Each overlay uses the layout in
+[Routing policy](../policy/README.md) and survives sysupgrade. The neutral image
+policy at `/usr/share/flint-vpn/policy` supplies the local lists whenever a
+profile has no usable overlay. The controller reports rejected overlays.
+`Tunnel` uses its VPN fallback and disables direct lists if a saved overlay
+or custom rules file is rejected.
+`routing-apply` reloads the selected profile after a manual overlay install.
+
+On the first managed startup in 0.9, the controller seeds Tunnel from the
+legacy local, VPN and game rulesets and custom VPN rules. Tunnel starts with
+empty inherited Direct lists. The existing overlay and all custom rules stay
+with Full proxy. Subsequent imports and edits affect only the targeted profile.
 
 ### Routing mode
 
-In FLR 0.8, select a mode on **Routing → Overview** or through the `settings`
+Select a mode on **Routing → Overview** or through the `settings`
 API. A patch such as `{"routing_mode":"tunnel"}` enables Tunnel. The Proxy
 page selects the connection used for tunneled traffic.
 
 | Routing mode | Default path | Rules for new flows |
 | --- | --- | --- |
-| **Full proxy** (`split`, default) | VPN | The installed policy and custom rules apply. Direct whitelist matches use the ISP. |
-| **Tunnel** (`tunnel`) | ISP | VPN-required, service and game lists and custom VPN rules send selected traffic through the tunnel. |
+| **Full proxy** (`split`, default) | VPN | The Full proxy rulesets and custom rules determine exceptions. |
+| **Tunnel** (`tunnel`) | ISP | The Tunnel rulesets and custom rules select VPN traffic and direct exceptions. |
 | **Direct** (`direct`) | ISP | FLR skips routing, device and DNS filter rules. OpenWrt handles DNS and forwarding. |
 
 Full proxy and Tunnel retain device profiles and the VPN kill switch. Tunnel
@@ -579,8 +584,9 @@ determines which native paths Direct can use.
 Older saved `full`, `full_domestic` and `proxy` values keep their existing
 semantics until the operator selects a current mode.
 
-`split` is stored as an absent key. Select `split`, `full_domestic` or `full`
-while 0.8 is running before rolling back to 0.7. For 0.6, remove the key by
+`split` is stored as an absent key. Rolling back to 0.8 restores its shared
+policy behavior. For 0.7, select `split`, `full_domestic` or `full` before
+rolling back. For 0.6, remove the key by
 selecting `split` as described in [the recovery guide](RECOVERY-0.6.ru.md).
 
 ### Stable egress
@@ -597,30 +603,40 @@ describe the underlying transport. [Configuration and acceptance](RELAY-RESILIEN
 
 ### Routing policy API
 
-LuCI «FLR → Routing» uses these operations. Their arguments are one object in
-the request field `routing`, for example
-`{"operation":"routing-entries","routing":{"ruleset":"vpn-services","query":"example","offset":0,"limit":100}}`.
+LuCI «FLR → Routing» uses one `routing` object per request.
+`{"operation":"routing-entries","routing":{"profile":"tunnel","ruleset":"vpn-services","query":"example","offset":0,"limit":100}}`
+reads the Tunnel service list.
 Unknown or duplicate argument keys are refused.
+
+Use the optional `profile` argument (`split` or `tunnel`) on overview,
+entries, custom rule edits, apply, export, import begin, reset, restore and
+RoscomVPN import. Requests without a profile address the Full proxy files.
+`routing-policy` returns the inspected profile and `profile_active` alongside
+the configured and applied modes. The `active` field on a ruleset indicates
+whether that profile uses it. A staged upload keeps its original target across
+chunk and commit requests. Continuation requests can omit `profile` or
+repeat the original value.
 
 | Operation | Permission | `routing` arguments | Successful `data` |
 | --- | --- | --- | --- |
-| `routing-policy` | read | none | `{mode, source:"overlay"\|"image", overlay_present, overlay_error, backup_present, policy:{policy.json text and number fields}, rulesets:[{name, class, counts:{domain, domain_suffix, domain_keyword, domain_regex, ip_cidr}, total, bytes, meta?, error?, active}], custom_rules:{summary:{total, enabled, vpn, direct}, revision, error}, live:{controller, vpn, applied_mode, pending?, last_apply?, last_apply_source?, custom_rules_error?}, limits}` |
-| `routing-entries` | read | `ruleset`, `query?`, `offset?`, `limit?` (1-200, default 100) | `{ruleset, source, total, matched, offset, entries:[{kind, value}]}`; `query` is a case-insensitive substring |
-| `routing-rules` | read | `query?`, `offset?`, `limit?` | `{revision, total, matched, offset, rules:[CustomRule + local?], error}`; `local` marks a rule that local destinations shadow |
-| `routing-rule-add` | write | `revision`, `rule:{type?, value, mode, comment?, enabled}` | `{revision, rule, total, apply}` |
+| `routing-policy` | read | `profile?` | `{mode, profile, profile_active, source:"overlay"\|"image", overlay_present, overlay_error, backup_present, policy:{policy.json text and number fields}, rulesets:[{name, class, counts:{domain, domain_suffix, domain_keyword, domain_regex, ip_cidr}, total, bytes, meta?, error?, active}], custom_rules:{summary:{total, enabled, vpn, direct}, revision, error}, live:{controller, vpn, applied_mode, pending?, last_apply?, last_apply_source?, custom_rules_error?}, limits}` |
+| `routing-entries` | read | `profile?`, `ruleset`, `query?`, `offset?`, `limit?` (1-200, default 100) | `{profile, ruleset, source, total, matched, offset, entries:[{kind, value}]}`. The query is a case-insensitive substring. |
+| `routing-rules` | read | `profile?`, `query?`, `offset?`, `limit?` | `{profile, revision, total, matched, offset, rules:[CustomRule + local?], error}`. The local flag marks a rule that local destinations shadow. |
+| `routing-rule-add` | write | `profile?`, `revision`, `rule:{type?, value, mode, comment?, enabled}` | `{profile, revision, rule, total, apply}` |
 | `routing-rule-update` | write | `revision`, `id`, `rule` | same |
 | `routing-rule-delete` | write | `revision`, `id` | same, `rule:null` |
-| `routing-apply` | write | none | `{apply}`: reload the installed policy and the custom rules and apply them |
-| `routing-export` | write | `offset?`, `sha256?` (required after the first chunk) | `{format, source, size, sha256, offset, next, more, data:base64, filename}` |
-| `routing-import-begin` | write | `size` (1 B-16 MiB), `sha256` | `{staging_id, size, chunk_bytes}` |
+| `routing-apply` | write | `profile?` | `{apply}` reports the reload of the installed policy and the custom rules |
+| `routing-export` | write | `profile?`, `offset?`, `sha256?` (required after the first chunk) | `{format, profile, source, size, sha256, offset, next, more, data:base64, filename}` |
+| `routing-import-begin` | write | `profile?`, `size` (1 B-16 MiB), `sha256` | `{staging_id, size, chunk_bytes}` |
 | `routing-import-chunk` | write | `staging_id`, `offset`, `data:base64` (at most 32 KiB decoded) | `{received, size}` |
-| `routing-import-commit` | write | `staging_id` | `{imported:{policy:bool, custom_rules?:n}, apply}` |
+| `routing-import-commit` | write | `staging_id` | `{imported:{policy:bool, custom_rules?:n}, apply, backup_present}` |
 | `routing-import-abort` | write | `staging_id` | `{aborted:true}` |
-| `routing-reset` | write | `accepted:true` | `{apply, backup_present}` |
-| `routing-restore-backup` | write | `accepted:true` | `{apply, backup_present}` |
+| `routing-reset` | write | `profile?`, `accepted:true` | `{apply, backup_present}` |
+| `routing-restore-backup` | write | `profile?`, `accepted:true` | `{apply, backup_present}` |
 
-`apply` is `{applied, pending?, source, mode, overlay_error?,
-custom_rules_error?}`. With the VPN running the change takes effect at once
+`apply` is `{applied, pending?, profile, inactive?, source, mode, overlay_error?,
+custom_rules_error?}`. Edits to an inactive profile are saved for its next
+activation. With the VPN running an active change takes effect at once
 through the routing-mode reconcile path: the effective policy (installed
 policy + custom rules, viewed for the routing mode) is rendered into the
 static nft sets in one transaction and handed to the DNS broker, which
@@ -632,8 +648,9 @@ the files are saved and used at the next start (`pending` says which).
 The export is a write like `connection-export` and `diagnostics-export`: it
 returns the private routing lists.
 
-**Custom rules** live in `/etc/flr-runtime/custom-rules.json` (0600, atomic
-write, kept across sysupgrade):
+**Custom rules** live in `/etc/flr-runtime/custom-rules.json` for Full proxy
+and in `/etc/flr-runtime/routing-tunnel/custom-rules.json` for Tunnel. Both
+files are 0600, written atomically and kept across sysupgrade.
 `{"format":"flr-custom-routing-rules","version":1,"rules":[{"id","type","value","mode","comment","enabled"}]}`.
 
 - `type` is `domain` (suffix match: `example.com` also matches
@@ -645,17 +662,18 @@ write, kept across sysupgrade):
   `0.0.0.0/8`, loopback, multicast and `240.0.0.0/4` are refused, and so is
   the same destination twice. At most 2048 rules; comments up to 120
   characters.
-- Full proxy applies both `vpn` and `direct` rules. Tunnel applies `vpn` rules.
-  Direct leaves all custom rules inactive. A `vpn` address rule may not overlap
-  the router LAN and requires LAN discovery.
+- Full proxy and Tunnel each apply their own `vpn` and `direct` rules.
+  Direct mode bypasses both profiles. A `vpn` address rule requires LAN
+  discovery and cannot overlap the router LAN.
 - Custom rules take precedence over every ruleset class except local
   destinations (`local-domains`, `local-ips`), which always stay local. Among
   custom rules the most specific match wins (longest domain suffix, longest
   IPv4 prefix); an exact tie goes to the VPN. Device profiles `direct` and
   `general` still cover a whole device. Address rules are the nft sets
   `custom_vpn4` and `custom_direct4`, matched before every list-derived set;
-  domain rules are reported by DNS under `vpn-required` and
-  `direct-essential`, whose address sets are matched first.
+  DNS puts custom Direct exceptions ahead of imported lists. When live DNS
+  answers for two names share an IPv4 address and disagree, the VPN binding
+  takes priority.
 - Edits name the `revision` they were made against; a changed list is refused
   with `routing rules changed; refresh before repeating the action`. An
   unreadable or invalid file is ignored at start (status `last_error`), and
@@ -663,7 +681,7 @@ write, kept across sysupgrade):
 
 **Import and export** use one JSON document:
 `{"format":"flr-routing-bundle","version":1,"source","policy":{policy.json},"rulesets":{"<name>":{ruleset},…},"custom_rules":{…}}`.
-The export holds the policy in use (overlay, or the image policy when there is
+The export holds the selected profile's policy (overlay, or the image policy when there is
 none) and the custom rules; it is built deterministically and cut into
 32 KiB base64 chunks, and a later chunk names the `sha256` of the first reply,
 so a change in between is refused. An import may carry the policy with all
@@ -671,10 +689,10 @@ eight rulesets, the custom rules, or both; a bare custom rules file is also
 accepted. Chunks are staged in `/var/run/flr-runtime/routing-import` (0700, owned by the controller, one import at
 a time; `begin` drops any other staged import, one hour expiry) and must
 arrive in order. `commit` checks size and SHA-256, validates everything,
-writes the candidate overlay into a temporary directory next to
-`/etc/flr-runtime/policy`, loads it with the controller's loader, then moves
-the current overlay to `/etc/flr-runtime/policy.backup` (replacing an older
-backup) and renames the candidate into place. A failure restores the previous
+writes the candidate overlay into a temporary directory next to that profile's
+`policy` directory, loads it with the controller's loader, then moves the old
+overlay to the corresponding `policy.backup` and renames the candidate into
+place. A failure restores the previous
 overlay; a refused import changes nothing. Imported custom rules replace the
 stored list. `routing-reset` moves the overlay to the backup (the image
 policy applies; custom rules stay); `routing-restore-backup` swaps the backup
@@ -694,7 +712,7 @@ sysupgrade, shown, exported, reset and restored like any other).
 | Operation | Permission | `routing` arguments | Successful `data` |
 | --- | --- | --- | --- |
 | `routing-roscomvpn-import` | write | exactly one of `url` (HTTPS, port 443, no credentials) or `staging_id` (a profile uploaded with `routing-import-begin`/`-chunk`, at most 1 MiB); `dry_run?`; `accepted:true` unless `dry_run` | controller running: `{pending:true, job, dry_run, download_path}`; offline: the result below with `pending:false` |
-| `routing-roscomvpn-status` | read | none | `{job:null}` or `{job:{id, pending, phase, dry_run, started, finished?, error?, result?}}` |
+| `routing-roscomvpn-status` | read | none | `{job:null}` or `{job:{id, profile, pending, phase, dry_run, started, finished?, error?, result?}}` |
 
 `result` is `{dry_run, installed, download_path, source, source_sha256, data:{geosite?, geoip?:{url, bytes, sha256, categories}}, report, timings:{profile_ms?, geosite_ms?, geoip_ms?, convert_ms, install_ms?, total_ms}, apply?, backup_present?}`;
 `report` is `{name, rulesets:{<name>:{counts, total, imported}}, categories:[{list, name, entries}], skipped:[{field, code, args?, reason, count, examples?}], not_applied:[…same…], notes:[{code, args?, text}], total_imported}`.
@@ -717,8 +735,8 @@ nothing.
 
 **Install** is the bundle import path: the converted policy.json and eight
 rulesets are staged next to the overlay, loaded with the controller's loader,
-the current overlay becomes `/etc/flr-runtime/policy.backup` («Restore
-backup» brings it back), and the result is applied live to new connections.
+the current overlay becomes the selected profile's `policy.backup` («Restore
+backup» brings it back), and the result applies to new connections when that profile is active.
 Custom rules are untouched. A failure at any step changes nothing.
 
 **Mapping** (list entries use Xray syntax; category names compare
@@ -728,8 +746,8 @@ leading `!` is part of the key, not a negation):
 
 | Profile | FLR |
 | --- | --- |
-| `DirectSites` | `roscom-direct-domains` (applies in routing mode `split` only) |
-| `DirectIp` | `roscom-direct-ips` (IPv4; split only) |
+| `DirectSites` | `roscom-direct-domains` in the selected profile |
+| `DirectIp` | `roscom-direct-ips` (IPv4) in the selected profile |
 | `ProxySites` | `vpn-required` (wins over every direct list) |
 | `ProxyIp` | `vpn-services` addresses (static VPN set, matched before the broad direct set) |
 | `geosite:private` / `geoip:private` in the direct lists | added to `local-domains` / `local-ips`; the image's local defaults are kept |

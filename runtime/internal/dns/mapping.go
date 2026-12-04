@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/MyHeartRaces/FLR/runtime/internal/contract"
 	"github.com/MyHeartRaces/FLR/runtime/internal/dataplane"
+	"github.com/MyHeartRaces/FLR/runtime/internal/policy"
 	mdns "github.com/miekg/dns"
 	"net/netip"
 	"strings"
@@ -24,16 +25,17 @@ type View struct {
 	// Alias is an upstream name queried for a rewritten client name.
 	Alias string
 }
-type Binding struct {
-	Class   contract.Class
-	Expires time.Time
-	Source  string
-}
 type namedBinding struct {
 	Name    string
 	View    View
 	Records map[netip.Addr]time.Time
 }
+
+type mappingTarget struct {
+	IP  netip.Addr
+	Set string
+}
+
 type Bindings struct{ names map[string]namedBinding }
 
 func NewBindings() *Bindings { return &Bindings{names: map[string]namedBinding{}} }
@@ -93,31 +95,20 @@ func (s *Bindings) reclassified(now time.Time, f Classifier) *Bindings {
 	return next
 }
 
-func priority(c contract.Class) int {
-	switch c {
-	case contract.General:
-		return 3
-	case contract.Games:
-		return 2
-	case contract.Direct:
-		return 1
-	}
-	return 0
-}
-func (s *Bindings) Snapshot(now time.Time) map[netip.Addr]Binding {
-	out := map[netip.Addr]Binding{}
+// Snapshot keeps independent timeouts for overlapping routing sets. The
+// dataplane decides which live set wins as each answer expires.
+func (s *Bindings) Snapshot(now time.Time) map[mappingTarget]time.Time {
+	out := map[mappingTarget]time.Time{}
 	for name, b := range s.names {
+		set := mappingSet(b.View)
 		for ip, expiry := range b.Records {
 			if !expiry.After(now) {
 				delete(b.Records, ip)
 				continue
 			}
-			old, ok := out[ip]
-			if !ok || bindingPriority(b.View.Class, b.View.Source) > bindingPriority(old.Class, old.Source) {
-				out[ip] = Binding{Class: b.View.Class, Expires: expiry, Source: b.View.Source}
-			} else if old.Class == b.View.Class && expiry.After(old.Expires) {
-				old.Expires = expiry
-				out[ip] = old
+			target := mappingTarget{IP: ip, Set: set}
+			if expiry.After(out[target]) {
+				out[target] = expiry
 			}
 		}
 		if len(b.Records) == 0 {
@@ -206,12 +197,13 @@ type MappingWriter interface {
 	Replace(View, string, []AddressTTL) error
 }
 type KernelMappings struct {
-	mu       sync.Mutex
-	applyMu  sync.Mutex
-	bindings *Bindings
-	pending  []chan error
-	flushing bool
-	apply    func(string) error
+	mu        sync.Mutex
+	applyMu   sync.Mutex
+	bindings  *Bindings
+	published map[mappingTarget]time.Time
+	pending   []chan error
+	flushing  bool
+	apply     func(string) error
 	// classify, once set by a routing mode change, decides the view of every
 	// new binding, so an answer resolved under the previous policy cannot
 	// reinstall a binding the new policy does not make.
@@ -235,10 +227,12 @@ func (k *KernelMappings) Replace(v View, name string, rs []AddressTTL) error {
 	}
 	k.mu.Lock()
 	now := time.Now()
-	k.bindings.Snapshot(now)
 	if len(k.bindings.names) >= 4096 {
-		k.mu.Unlock()
-		return fmt.Errorf("DNS mapping capacity reached")
+		k.bindings.Snapshot(now)
+		if len(k.bindings.names) >= 4096 {
+			k.mu.Unlock()
+			return fmt.Errorf("DNS mapping capacity reached")
+		}
 	}
 	if k.classify == nil {
 		k.bindings.Replace(now, v, name, rs)
@@ -254,6 +248,11 @@ func (k *KernelMappings) Replace(v View, name string, rs []AddressTTL) error {
 		for id, group := range groups {
 			k.bindings.Replace(now, views[id], name, group)
 		}
+	}
+	// An in-flight transaction can still change which mappings are installed.
+	if !k.flushing && mappingsCover(k.published, k.bindings.Snapshot(now)) {
+		k.mu.Unlock()
+		return nil
 	}
 	committed := make(chan error, 1)
 	k.pending = append(k.pending, committed)
@@ -275,22 +274,32 @@ func (k *KernelMappings) ApplyPolicy(f Classifier, static string) error {
 	defer k.mu.Unlock()
 	now := time.Now()
 	next := k.bindings.reclassified(now, f)
-	if err := k.apply(static + next.batch(now)); err != nil {
+	snapshot := next.Snapshot(now)
+	if err := k.apply(static + mappingBatch(now, snapshot)); err != nil {
 		return err
 	}
-	k.bindings, k.classify = next, f
+	k.bindings, k.published, k.classify = next, snapshot, f
 	return nil
 }
 
-func (s *Bindings) batch(now time.Time) string {
+func mappingsCover(published, desired map[mappingTarget]time.Time) bool {
+	for target, expiry := range desired {
+		if published[target].Before(expiry) {
+			return false
+		}
+	}
+	return true
+}
+
+func mappingBatch(now time.Time, snapshot map[mappingTarget]time.Time) string {
 	var req strings.Builder
-	for _, set := range []string{"required4", "essential4", "games4", "services4", "direct_domains4"} {
+	for _, set := range dataplane.DomainMappingSets() {
 		fmt.Fprintf(&req, "flush set inet flr %s\n", set)
 	}
-	for ip, b := range s.Snapshot(now) {
-		ttl := b.Expires.Sub(now).Milliseconds()
+	for target, expiry := range snapshot {
+		ttl := expiry.Sub(now).Milliseconds()
 		if ttl > 0 {
-			fmt.Fprintf(&req, "add element inet flr %s { %s timeout %dms }\n", MappingSet(b), ip, ttl)
+			fmt.Fprintf(&req, "add element inet flr %s { %s timeout %dms }\n", target.Set, target.IP, ttl)
 		}
 	}
 	return req.String()
@@ -304,47 +313,43 @@ func (k *KernelMappings) flush() {
 		k.mu.Lock()
 		waiters := k.pending
 		k.pending = nil
-		batch := k.bindings.batch(time.Now())
+		now := time.Now()
+		snapshot := k.bindings.Snapshot(now)
 		k.mu.Unlock()
-		err := k.apply(batch)
+		err := k.apply(mappingBatch(now, snapshot))
+		k.mu.Lock()
+		if err == nil {
+			k.published = snapshot
+		}
+		more := len(k.pending) != 0
+		k.flushing = more
+		k.mu.Unlock()
 		k.applyMu.Unlock()
 		for _, waiter := range waiters {
 			waiter <- err
 		}
-		k.mu.Lock()
-		if len(k.pending) == 0 {
-			k.flushing = false
-			k.mu.Unlock()
+		if !more {
 			return
 		}
-		k.mu.Unlock()
 	}
 }
 
-func MappingSet(b Binding) string {
-	switch b.Class {
+func mappingSet(v View) string {
+	switch v.Class {
 	case contract.Games:
 		return "games4"
 	case contract.Direct:
-		if b.Source == "direct-essential" {
+		switch v.Source {
+		case policy.CustomDirectSource:
+			return dataplane.CustomDirectDNSSet
+		case "direct-essential":
 			return "essential4"
 		}
 		return "direct_domains4"
 	default:
-		if b.Source == "vpn-required" {
+		if v.Source == "vpn-required" {
 			return "required4"
 		}
 		return "services4"
 	}
-}
-
-func bindingPriority(c contract.Class, source string) int {
-	n := priority(c) * 10
-	if source == "vpn-required" {
-		n += 2
-	}
-	if source == "direct-essential" {
-		n++
-	}
-	return n
 }

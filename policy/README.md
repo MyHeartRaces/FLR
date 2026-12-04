@@ -1,13 +1,13 @@
 # Routing policy
 
-The image ships a neutral policy: local destinations (LAN, private ranges,
-`.lan`/`.local` names) stay local and **everything else goes through the
-VPN**. No routing lists are part of this repository or the public image.
+The image ships a neutral policy. Local destinations (LAN, private ranges
+and `.lan`/`.local` names) stay local. Unlisted public traffic uses the VPN
+in **Full proxy** and the ISP in **Tunnel**. Owner rules live on the router.
 
 ## Private overlay
 
-An owner can install a private policy on the router at
-`/etc/flr-runtime/policy/` with the same layout:
+Both profiles accept the same overlay layout. Full proxy uses
+`/etc/flr-runtime/policy/`. Tunnel uses `/etc/flr-runtime/routing-tunnel/policy/`.
 
 ```
 policy.json                 {"format":"flint2-home-vpn-routing-policy","version":3,"default_class":"vpn-general"}
@@ -17,29 +17,33 @@ rulesets/vpn-required.json         domains/CIDRs that must use the VPN (wins ove
 rulesets/direct-essential.json     services that must go direct (banks, government)
 rulesets/game-platforms.json       game platforms, carried by the Games class
 rulesets/vpn-services.json         services pinned to the VPN
-rulesets/roscom-direct-domains.json  broad direct domains (used only in routing mode "split")
-rulesets/roscom-direct-ips.json      broad direct CIDRs (used only in routing mode "split")
+rulesets/roscom-direct-domains.json  broad direct domains
+rulesets/roscom-direct-ips.json      broad direct CIDRs
 ```
 
 Each ruleset is `{"version":3,"rules":[{"domain":[…],"domain_suffix":[…],
 "domain_keyword":[…],"domain_regex":[…],"ip_cidr":[…]}]}`.
 
-The controller uses the overlay when it loads cleanly and otherwise falls
-back to the image policy (all traffic through the VPN) and reports the
-overlay error. `/etc/flr-runtime/` is kept across sysupgrade.
+The controller reports a rejected overlay and uses the image policy for that
+profile. Tunnel defaults to the VPN if it loses an expected overlay or if its
+custom rules file is missing or rejected. A completed reset records the
+intentional use of the image policy and restores the ISP default. The two
+profiles, their backups, and that selection are kept across sysupgrade.
+After a restore is interrupted, startup recovers the parked overlay and keeps
+the VPN fallback until an administrator restores, resets, or imports a policy.
+On the first FLR 0.9 startup, Tunnel starts with a copy of the local, VPN and
+game lists that applied in FLR 0.8 Tunnel. Inherited direct lists start empty.
 
 ## Managing it from LuCI
 
-«FLR → Routing» shows which policy is in use, counts and pages through every
-ruleset, and holds the owner's **custom rules** (domains, IPv4 addresses,
-subnets and ranges sent through the VPN or directly through the ISP), stored
-only on the router in `/etc/flr-runtime/custom-rules.json`. Custom rules take
-precedence over the rulesets except local destinations. The same page exports
-the effective configuration (policy, rulesets and custom rules) as one JSON
-file, imports such a file as the overlay (the previous overlay is kept as
-`/etc/flr-runtime/policy.backup`), and resets to the image default. Changes
-apply to new connections without restarting the VPN. API and file formats:
-`docs/ROUTER-API.md`, "Routing policy API".
+Under **FLR → Routing**, select Full proxy or Tunnel to browse rulesets,
+edit custom rules, and import or export that profile. Both profiles accept VPN
+and Direct rules for domains, IPv4 addresses, subnets and ranges. A direct
+exception can carve out a destination inside a Tunnel VPN rule. Local
+destinations have priority. On first startup, enabled and disabled legacy
+custom VPN rules are copied into Tunnel. Each profile saves its own edits,
+exports and previous overlay. Changes to the active profile apply to new
+connections without restarting the VPN. [API and file formats](../docs/ROUTER-API.md#routing-policy-api)
 
 ## RoscomVPN profiles
 

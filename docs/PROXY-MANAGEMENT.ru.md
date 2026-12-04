@@ -34,7 +34,10 @@
 
 ## Сборка и проверка
 
-Sing-box1.14.2 строится из закреплённых исходников Go1.26.8 с CGO=0 и QUIC/WireGuard/uTLS/gVisor tags (gVisor необходим для production WGWS). `ci/build-sing-box.py` работает только в disposable Linux AMD64 GitHub Actions. Upstream Makefile и `@latest` инструменты не запускаются. Проверяются архив исходников, точные go.mod/go.sum, реальные embedded build settings и linked modules обеих статических целей.
+The image build uses the current stable sing-box source release and applies
+the FLR patch. It builds static ARM64 and AMD64 binaries with QUIC, WireGuard,
+uTLS and gVisor. The AMD64 build checks the production configuration fixtures.
+[Engine selection and compatibility checks](ENGINE-POLICY.ru.md)
 
 Перед упаковкой matching AMD64 engine проверяет настоящие конфиги production renderer. Resolver сохраняет custom source provenance и не подменяет отсутствующую или не прошедшую проверку сборку официальным prebuilt. SDK получает проверенные binary/LICENSE; пакет и rootfs должны сохранять их SHA. Proxy JS и CSS обязательны в проверяемом runtime root.
 

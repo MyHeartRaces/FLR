@@ -5,28 +5,28 @@
 // Routing · custom rules: hand-picked domains and IPv4 addresses, subnets or
 // ranges sent through the VPN or directly through the ISP. Every edit names
 // the list revision it was made against; a changed list is reloaded.
-return view.extend({
- load:function() {
-  return Promise.all([flr.routing('routing-rules',{offset:0,limit:50}),flr.routing('routing-policy')]).catch(function(e){return [{unsupported:String(e && e.message || e)},{}];});
- },
- render:function(data) {
-  var state={list:data[0],policy:data[1] || {},query:'',offset:0,limit:50},canWrite=L.hasViewPermission();
-  var head=[flr.style(),E('h2',{},_('Routing · custom rules'))];
-  if(!state.list || state.list.unsupported || !Array.isArray(state.list.rules))
-   return E('div',{class:'flr-page'},head.concat([E('p',{class:'flr-notice'},[_('The controller did not return the custom rules: %s').format(state.list && state.list.unsupported || _('no data'))])]));
+async function readRules(profile,args){
+ args.profile=profile;
+ var list=await flr.routing('routing-rules',args);
+ if(!list || !Array.isArray(list.rules) || (profile && list.profile!==profile))throw new Error(_('FLR returned no valid reply. Check the service and retry.'));
+ return list;
+}
+function renderRules(policy,list) {
+  var profile=policy.profile,live=policy.live || {},activeMode=live.applied_mode || policy.mode;
+  var state={list:list,query:'',offset:0,limit:50},canWrite=L.hasViewPermission();
   function field(tag,attrs,children){attrs=attrs || {};attrs.disabled=canWrite?null:true;return E(tag,attrs,children);}
   var types=[['',_('Detect automatically')],['domain',_('Domain and subdomains')],['ip',_('IPv4 address')],['cidr',_('IPv4 subnet (CIDR)')],['range',_('IPv4 range (first-last)')]];
   var modes=[['vpn',_('Through the VPN')],['direct',_('Directly through the ISP')]];
   var typeNames={domain:_('domain'),ip:_('address'),cidr:_('subnet'),range:_('range')};
   var listBox=E('div',{class:'flr-rules'}),info=E('p',{class:'flr-muted'});
-  async function refresh(){state.list=await flr.routing('routing-rules',{query:state.query,offset:state.offset,limit:state.limit});draw();}
+  async function refresh(){state.list=await readRules(profile,{query:state.query,offset:state.offset,limit:state.limit});draw();}
   async function after(result){
-   if(state.policy.mode==='direct')flr.notify(_('Rules saved. Direct mode bypasses them.'));
+   if(!profile && policy.mode==='direct')flr.notify(_('Rules saved. Direct mode bypasses them.'));
    else if(result && result.apply)flr.notify(flr.applyText(result.apply));
    await refresh();
   }
   async function failed(error){if(/routing rules changed/i.test(error && error.message || ''))await refresh();}
-  function act(label,make,aria){return flr.action(label,function(){var request=make();request.routing.revision=state.list.revision;return request;},after,failed,aria);}
+  function act(label,make,aria){return flr.action(label,function(){var request=make();request.routing.profile=profile;request.routing.revision=state.list.revision;return request;},after,failed,aria);}
   function select(options,value,name){return field('select',{'data-field':name},options.map(function(o){return E('option',{value:o[0],selected:o[0]===value?true:null},[o[1]]);}));}
   // One rule form; read() checks the obvious mistakes before the router does.
   function form(rule,prefix) {
@@ -51,7 +51,8 @@ return view.extend({
    if(!rule.enabled)badges.push(E('span',{class:'flr-badge'},_('rule disabled')));
    var notes=[];
    if(rule.local)notes.push(E('p',{class:'flr-notice'},_('Local destinations cover this rule; there they always stay local.')));
-   if(rule.mode==='direct' && (state.policy.mode==='full' || state.policy.mode==='tunnel'))notes.push(E('p',{class:'flr-muted'},_('Direct rules are inactive in this mode.')));
+   if(rule.mode==='direct' && ((activeMode==='full' && profile!=='tunnel') || (!profile && activeMode==='tunnel')))
+    notes.push(E('p',{class:'flr-muted'},_('Direct rules are inactive in this mode.')));
    function update(changes){var r={type:rule.type,value:rule.value,mode:rule.mode,comment:rule.comment || '',enabled:rule.enabled};Object.keys(changes).forEach(function(k){r[k]=changes[k];});return {operation:'routing-rule-update',routing:{id:rule.id,rule:r}};}
    return E('article',{class:'flr-card flr-rule','data-rule':rule.id},[
     E('div',{class:'flr-connection-head'},[E('h4',{class:'flr-value'},[String(rule.value)])].concat(badges)),
@@ -73,12 +74,30 @@ return view.extend({
    if(l.error)info.replaceChildren(_('Rules %s–%s of %s matching (%s in total).').format(from,to,l.matched,l.total),E('br'),_('The stored rules file is not in use: %s').format(l.error));
   }
   draw();
-  return E('div',{class:'flr-page'},head.concat([
+  return [
    E('section',{class:'flr-card'},[
+    activeMode==='direct'?E('p',{class:'flr-notice'},_('Direct mode bypasses custom rules. You can edit saved rules for the other modes.')):flr.routingProfileStatus(policy),
     E('p',{},_('A custom rule matches a domain and its subdomains, an IPv4 address, subnet or range. The most specific active rule wins. When two active rules match the same destination equally, the VPN rule wins. Local destinations stay on the LAN.')),
-    E('p',{class:'flr-muted'},_('Full proxy applies both VPN and direct rules. Tunnel applies VPN rules. Changes to active rules apply to new connections. Rules are stored on the router.')),
-    state.policy.mode==='direct'?E('p',{class:'flr-notice'},_('Direct mode bypasses custom rules. You can edit saved rules for the other modes.')):'']),
+    E('p',{class:'flr-muted'},profile?_('Full proxy and Tunnel each have VPN and direct rules. Changes to active rules apply to new connections.'):_('Full proxy applies both VPN and direct rules. Tunnel applies VPN rules. Changes to active rules apply to new connections. Rules are stored on the router.'))]),
    addCard,
-   E('section',{class:'flr-card'},[E('h3',{},_('Rules')),E('div',{class:'flr-actions'},[search,E('button',{class:'cbi-button',click:function(){state.query=search.value;state.offset=0;return refresh().catch(flr.error);}},_('Search'))]),info,listBox,E('div',{class:'flr-actions'},[prev,next])])]));
+   E('section',{class:'flr-card'},[E('h3',{},_('Rules')),E('div',{class:'flr-actions'},[search,E('button',{class:'cbi-button',click:function(){state.query=search.value;state.offset=0;return refresh().catch(flr.error);}},_('Search'))]),info,listBox,E('div',{class:'flr-actions'},[prev,next])])];
+}
+return view.extend({
+ load:async function(){
+  try {
+   var preferred=new URLSearchParams(window.location.search).get('profile');
+   var policy=await flr.initialRoutingPolicy(preferred);
+   return {policy:policy,list:await readRules(policy.profile,{offset:0,limit:50})};
+  } catch(e) {return {unsupported:String(e && e.message || e)};}
+ },
+ render:function(data){
+  var head=[flr.style(),E('h2',{},_('Routing · custom rules'))];
+  if(data.unsupported)return E('div',{class:'flr-page'},head.concat([E('p',{class:'flr-notice'},[_('The controller did not return the custom rules: %s').format(data.unsupported)])]));
+  var body=E('div',{},renderRules(data.policy,data.list));
+  var control=flr.routingProfileControl(data.policy.profile,body,async function(profile){
+   var selected=await Promise.all([flr.routingPolicy(profile),readRules(profile,{offset:0,limit:50})]);
+   body.replaceChildren.apply(body,renderRules(selected[0],selected[1]));
+  });
+  return E('div',{class:'flr-page'},head.concat([control,body].filter(Boolean)));
  },handleSave:null,handleSaveApply:null,handleReset:null
 });

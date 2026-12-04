@@ -3,7 +3,8 @@
 
 import json
 import os
-from buildlib import check_native_lock, check_elf, load_resolved_lock, sha256, sdk_feeds
+from awg_release import awg_package_version
+from buildlib import check_native_lock, check_elf, go_build_info, load_resolved_lock, sha256, sdk_feeds
 from pathlib import Path
 import shutil
 import sys
@@ -11,7 +12,11 @@ import sys
 def prepare_sdk(project, sdk, output, source_commit):
     lock = load_resolved_lock(project, output, source_commit)
     check_native_lock(lock)
-    check_elf(project / "out/runtime/flr-controller", static=True)
+    controller = project / "out/runtime/flr-controller"
+    check_elf(controller, static=True)
+    if lock.get('engine_policy', {}).get('sing_box_selection') == 'official-stable-patched-source':
+        if go_build_info(controller)['go_version'] != 'go' + lock['runtime']['go_version']:
+            raise ValueError('controller was built with a different Go compiler')
     definitions = []
     definitions.extend(['FLR_SING_BOX_VERSION:='+lock['sing_box']['version'], 'FLR_SING_BOX_TAG:='+lock['sing_box']['release_tag']])
     # The apk version (e.g. 1.14.4.1) differs from the binary's own version string
@@ -23,8 +28,10 @@ def prepare_sdk(project, sdk, output, source_commit):
         for field, value in [('VERSION',item['version']),('TAG',item['release_tag']),('ARCHIVE',item['archive']),('SOURCE_URL',item['url'].rsplit('/',1)[0]),('SHA256',item['sha256'])]:
             definitions.append('FLR_' + name.upper() + '_' + field + ':=' + value)
     for name in ['module','tools']:
-        definitions.append('FLR_AWG_' + name.upper() + '_VERSION:=' + lock['awg'][name+'_version'])
+        version = lock['awg'][name+'_version']
+        definitions.append('FLR_AWG_' + name.upper() + '_VERSION:=' + awg_package_version(version))
         definitions.append('FLR_AWG_' + name.upper() + '_COMMIT:=' + lock['awg'][name+'_commit'])
+    definitions.append('FLR_AWG_MODULE_UPSTREAM_VERSION:=' + lock['awg']['module_version'])
     (sdk / 'flr-engine-lock.mk').write_text('\n'.join(definitions) + '\n')
     feeds = lock["openwrt"]["feeds"]
     (sdk / "feeds.conf").write_text(sdk_feeds((sdk / "feeds.conf.default").read_text(), feeds))

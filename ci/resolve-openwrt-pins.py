@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Resolve exact OpenWrt release pins for build/versions.lock.json.
+"""Resolve exact OpenWrt release pins for review or for the image build.
 
-CI only (needs network and Docker). Nothing here is used by the image build:
-the output is a reviewed lock change that a human commits.
+The explicit --version mode emits a reference lock for manual review.
+In GitHub Actions, --latest records the official stable platform for one build.
 
 Method, in order of trust:
   1. Official release files on downloads.openwrt.org: sha256sums (SDK and
@@ -14,14 +14,15 @@ Method, in order of trust:
   3. SOURCE_DATE_EPOCH: the SDK's version.date when present, otherwise the
      commit date of the release revision in openwrt/openwrt.
 
-Self-check: before emitting pins for a new release, the same method is run
-for the release already in the lock. Values derived from official files must
-reproduce the lock exactly or nothing is emitted. A moved container tag is
-reported, not fatal: a digest pin stays immutable either way.
+Manual self-check: before emitting a reference lock for a new release, derive
+the pins for the release already in the reference lock and compare them.
+A moved container tag is reported because the older digest stays immutable.
 """
 import argparse
 import datetime
+import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -30,8 +31,9 @@ import urllib.request
 
 TARGET = 'mediatek/filogic'
 BASE = 'https://downloads.openwrt.org/releases/{version}/targets/' + TARGET + '/'
+RELEASE_VERSIONS = 'https://downloads.openwrt.org/.versions.json'
 CONTAINER_TAGS = ['mediatek-filogic-v{version}', 'mediatek-filogic-{version}']
-VERSION_RE = re.compile(r'^\d{2}\.\d{2}\.\d{1,2}$')
+VERSION_RE = re.compile(r'^[0-9]{2}\.[0-9]{2}\.[0-9]{1,2}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 MAX_TEXT = 4 * 1024 * 1024
@@ -141,6 +143,27 @@ def official_pins(version, fetch):
     return pins
 
 
+def stable_version():
+    metadata = json.loads(http_text(RELEASE_VERSIONS))
+    version = metadata.get('stable_version') if isinstance(metadata, dict) else None
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        raise ValueError('OpenWrt release index has an invalid stable_version')
+    return version
+
+
+def check_profile(version, device):
+    metadata = json.loads(http_text(BASE.format(version=version) + 'profiles.json'))
+    if not isinstance(metadata, dict) or (
+            metadata.get('version_number'), metadata.get('target'), metadata.get('arch_packages')
+    ) != (version, device['target'], device['arch']):
+        raise ValueError('OpenWrt profiles.json disagrees with the selected release, target or architecture')
+    profiles = metadata.get('profiles')
+    profile = profiles.get(device['profile']) if isinstance(profiles, dict) else None
+    supported = profile.get('supported_devices') if isinstance(profile, dict) else None
+    if not isinstance(supported, list) or device['supported_device'] not in supported:
+        raise ValueError('OpenWrt profiles.json does not include the required device profile')
+
+
 def lock_section(previous, pins, containers, epoch):
     section = dict(previous)
     section.update({
@@ -204,7 +227,8 @@ def container_digest(kind, version):
         except RuntimeError:
             continue
         digests = json.loads(docker('image', 'inspect', '--format', '{{json .RepoDigests}}', reference))
-        pinned = [d for d in digests if d.startswith('ghcr.io/openwrt/' + kind + '@sha256:')]
+        prefix = 'ghcr.io/openwrt/' + kind + '@sha256:'
+        pinned = [d for d in digests if d.startswith(prefix) and SHA256_RE.fullmatch(d[len(prefix):])]
         if len(pinned) == 1:
             return reference, pinned[0]
     raise RuntimeError('no official ' + kind + ' container found for ' + version)
@@ -246,16 +270,40 @@ def resolve(version, token, containers_required=True):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--version', required=True)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument('--version', help='emit review artifacts for an explicit OpenWrt release')
+    choice.add_argument('--latest', action='store_true', help='record the current stable OpenWrt for this image build')
     parser.add_argument('--lock', default='build/versions.lock.json')
     parser.add_argument('--out', default='out/openwrt-pins')
     parser.add_argument('--token-env', default='GITHUB_TOKEN')
     args = parser.parse_args(argv)
-    import os
     token = os.environ.get(args.token_env) or None
-    lock = json.loads(pathlib.Path(args.lock).read_text())
+    source_bytes = pathlib.Path(args.lock).read_bytes()
+    lock = json.loads(source_bytes)
     current = lock['openwrt']
     out = pathlib.Path(args.out)
+    if args.latest:
+        from engine_compat import require_ci
+
+        require_ci()
+        source_commit = os.environ.get('GITHUB_SHA', '')
+        if not COMMIT_RE.fullmatch(source_commit):
+            raise ValueError('valid GITHUB_SHA required for OpenWrt platform resolution')
+        version = stable_version()
+        check_profile(version, current)
+        pins, containers, _, epoch, _ = resolve(version, token)
+        section = lock_section(current, pins, containers, epoch)
+        receipt = {
+            'format': 'flr-openwrt-platform-v1',
+            'source_commit': source_commit,
+            'source_lock_sha256': hashlib.sha256(source_bytes).hexdigest(),
+            'openwrt': section,
+        }
+        out.mkdir(parents=True, exist_ok=True)
+        (out / 'platform.json').write_text(json.dumps(receipt, indent=2) + '\n')
+        print(json.dumps(section, indent=2))
+        return 0
+
     out.mkdir(parents=True, exist_ok=True)
     report = {'format': 'flr-openwrt-pins-v1', 'current': current['version'], 'requested': args.version}
 

@@ -209,8 +209,15 @@ def _read_json(path):
 
 def build(args):
     """Cross-check lock, receipt, native report and binary, then write the channel."""
-    lock = _read_json(args.lock)['sing_box']
-    receipt = _read_json(args.receipt)
+    # Isolated Python omits the script directory from imports.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from sing_box_source import load_selected_pin, validate_receipt
+    reference = _read_json(args.lock)['sing_box']
+    receipt_path = Path(args.receipt)
+    if receipt_path.is_symlink() or not receipt_path.is_file() or receipt_path.stat().st_size > 1024 * 1024:
+        raise ValueError('bounded source build receipt required')
+    receipt_data = receipt_path.read_bytes()
+    receipt = json.loads(receipt_data)
     native = _read_json(args.native)
     binary_path = Path(args.binary)
     if binary_path.is_symlink() or not binary_path.is_file():
@@ -219,10 +226,12 @@ def build(args):
     digest = hashlib.sha256(binary).hexdigest()
     source_commit = args.source_commit or os.environ.get('GITHUB_SHA', '')
     _text(source_commit, HEX40, 'source_commit')
+    lock = load_selected_pin(reference, receipt_path.parent, source_commit)
     target = receipt.get('targets', {}).get('linux/arm64', {})
     if target.get('sha256') != digest or target.get('size') != len(binary):
         raise ValueError('binary differs from the verified build receipt')
-    compat = native.get('engine', {}).get('compatibility', {})
+    engine = native.get('engine', {})
+    compat = engine.get('compatibility', {})
     if compat.get('arm64_binary_sha256') != digest:
         raise ValueError('binary differs from the natively checked ARM64 payload')
     if native.get('source_commit') != source_commit:
@@ -231,6 +240,11 @@ def build(args):
             or native.get('capabilities') != lock['capabilities']
             or receipt.get('custom_version') != lock['version'] or receipt.get('capabilities') != lock['capabilities']):
         raise ValueError('lock, receipt and native report disagree on version or capabilities')
+    if engine.get('source_pin') != lock:
+        raise ValueError('native report disagrees with the selected source identity')
+    if engine.get('receipt_sha256') != hashlib.sha256(receipt_data).hexdigest() or engine.get('source_build') != receipt:
+        raise ValueError('source build receipt differs from the native validation report')
+    validate_receipt(lock, receipt)
     now = args.now or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     date = args.date or _time(now, 'now').strftime('%Y%m%d')
     tag = release_tag(date, args.run_number)

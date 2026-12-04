@@ -91,8 +91,8 @@
     "upload_artifact": "ea165f8d65b6e75b540449e92b4886f43607fa02"
   },
   "runtime": {
-    "version": "0.8",
-    "go_version": "1.26.8",
+    "version": "0.9",
+    "go_version": "stable",
     "dependencies": {
       "github.com/miekg/dns": "v1.1.68",
       "golang.org/x/net": "v0.40.0",
@@ -134,9 +134,10 @@
   },
   "engine_policy": {
     "selection": "official-latest-compatible-stable",
-    "reference_role": "previous build record, revalidate before fallback",
-    "validation": "production renderer + matching-version native config/CLI + paired AWG UAPI + pinned SDK/rootfs ABI",
+    "reference_role": "historical build inputs and package layout; releases are resolved per build",
+    "validation": "production renderer + matching-version native config/CLI + paired AWG UAPI + matching SDK/rootfs ABI",
     "hardware_qualification": false,
-    "sing_box_selection": "pinned-minimal-source-build; no prebuilt fallback"
+    "sing_box_selection": "official-stable-patched-source",
+    "openwrt_selection": "official-current-stable"
   }
 }

@@ -26,17 +26,17 @@ def version(tag):
     return tuple(int(x) for x in tag.lstrip('v').split('.'))
 
 
-def stable(releases, limit=MAX_CANDIDATES):
+def stable(releases, limit=MAX_CANDIDATES, *, version_key=version):
     candidates = []
     for release in releases:
         if release.get('draft') or release.get('prerelease'):
             continue
         try:
-            version(release.get('tag_name'))
+            version_key(release.get('tag_name'))
         except Incompatible:
             continue
         candidates.append(release)
-    return sorted(candidates, key=lambda r: version(r['tag_name']), reverse=True)[:limit] if limit is not None else sorted(candidates, key=lambda r: version(r['tag_name']), reverse=True)
+    return sorted(candidates, key=lambda r: version_key(r['tag_name']), reverse=True)[:limit]
 
 
 def select_compatible(releases, check):
@@ -103,9 +103,9 @@ class OfficialAPI:
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise IntegrityError('invalid official API response') from error
 
-    def releases(self, repository):
+    def releases(self, repository, *, version_key=version):
         latest = self.json(repository + '/releases/latest')
-        if not isinstance(latest, dict) or not stable([latest]):
+        if not isinstance(latest, dict) or not stable([latest], version_key=version_key):
             raise IntegrityError('official latest stable metadata unavailable')
         releases = {latest['tag_name']: latest}
         # Full release objects include every architecture asset; thirty objects
@@ -114,11 +114,11 @@ class OfficialAPI:
             history = self.json(repository + '/releases?per_page=' + str(HISTORY_PAGE_SIZE) + '&page=' + str(page))
             if not isinstance(history, list) or len(history) > HISTORY_PAGE_SIZE or any(not isinstance(item, dict) for item in history):
                 raise IntegrityError('official release history page malformed or unbounded')
-            for item in stable(history):
+            for item in stable(history, version_key=version_key):
                 releases[item['tag_name']] = item
             if len(releases) >= MAX_CANDIDATES or len(history) < HISTORY_PAGE_SIZE:
                 break
-        return stable(releases.values())
+        return stable(releases.values(), version_key=version_key)
 
     def asset(self, release, repository, name):
         matches = [a for a in release.get('assets', []) if a.get('name') == name]

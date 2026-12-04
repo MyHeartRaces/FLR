@@ -1,8 +1,8 @@
 # sing-box-random-sni — audited optional client build
 
-Deterministic, fail-closed offline build of sing-box 1.14.4
-(source commit `c005f35300ce76427dc285481ec5695f5b179cd2`) with the opt-in
-Hysteria2 per-QUIC-dial random SNI extension.
+Offline build of the FLR-patched sing-box client. Use the source archive and
+`selection.json` recorded by the current stable CI build. The archived 1.14.4
+archive is also accepted for replaying the earlier recipe.
 
 ## What the patch adds
 
@@ -33,8 +33,6 @@ only (no insecure/utls/reality/ech/engine/disable_sni), Go TLS engine
 
 - No downloads, no package installation, no network, DNS, TLS, QUIC or tunnel
   execution. The Go commands below are native compilation/tests only.
-- Not compatible with the standard firmware's locked sing-box 1.14.2 build;
-  this patch applies only to the recorded 1.14.4 source revision above.
 
 FLR integration also requires the updated runtime in this branch: it imports
 the suffix and checks the engine's capability before WAN changes. The locally
@@ -43,15 +41,14 @@ image. Neither component is installed automatically.
 
 ## Inputs
 
-- `.ops/maintenance-20261107/sing-box-source.tar.gz`
-  (SHA-256 `1c4d2b3bf261a8d98e1b026be0bbcddbcb3f53bbca77eb15e8f25f7d4e602e59`)
-- Existing Go 1.26.8 toolchain (`.ops/maintenance-20261107/toolchain/go`)
-- Existing module cache (`.ops/maintenance-20261107/gomodcache`)
+- The verified source archive and CI selection directory for the chosen build.
+- An existing stable Go toolchain that satisfies the selected release's
+  `go.mod` and an existing module cache with its dependencies.
 
-`patch.json` pins every edited file's before-SHA and every payload SHA;
-`build.py` verifies them before touching the workspace and re-verifies the
-patched tree, `go.mod`/`go.sum` pins, linked module ZIPs and extracted cache
-files after the build. Linked modules are audited separately for the host
+`build.py` checks the archive SHA-256, applies the patch at its checked
+anchors and verifies the recorded tree digests. It verifies the patched tree,
+`go.mod`, `go.sum`, and the linked module ZIPs and extracted cache files.
+Linked modules are audited separately for the host
 and for each requested build target under its own GOOS/GOARCH — cross-target
 builds can link platform-only modules (e.g. Linux netlink/nftables) that a
 host-only audit never sees, and each of them must still match `go.sum`, the
@@ -63,10 +60,11 @@ target binding of every linked module.
 
 ```sh
 python3 client/sing-box-random-sni/build.py \
-  --archive .ops/maintenance-20261107/sing-box-source.tar.gz \
+  --archive <matching source archive> \
+  --selection-dir <directory containing selection.json> \
   --workdir <fresh scratch dir> \
-  --go .ops/maintenance-20261107/toolchain/go/bin/go \
-  --module-cache .ops/maintenance-20261107/gomodcache \
+  --go <existing stable go executable> \
+  --module-cache <existing module cache> \
   --targets linux/arm64
 ```
 

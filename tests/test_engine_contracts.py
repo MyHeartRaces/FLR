@@ -76,9 +76,9 @@ class AWGPairSelection(unittest.TestCase):
                 if '/git/blobs/' in path:return self.blobs[path.split('/git/blobs/')[1]]
                 raise AssertionError(path)
         tools=[{'tag_name':'v99.0.0','draft':False,'prerelease':False}]
-        module,tool,rejected=awg.resolve_pair(OfficialFixture(),'v3.1.0',tools)
+        module,tool,rejected=awg.resolve_pair(OfficialFixture(),tools)
         self.assertEqual((module['version'],tool['version'],rejected),('99.0.0','99.0.0',[]))
-        module,tool,rejected=awg.resolve_pair(OfficialFixture(shifted=True),'v3.1.0',tools)
+        module,tool,rejected=awg.resolve_pair(OfficialFixture(shifted=True),tools)
         self.assertEqual(module['version'],'3.1.0')
         self.assertEqual(tool['version'],'99.0.0')
         self.assertIn('UAPI indices disagree',rejected[0]['reason'])

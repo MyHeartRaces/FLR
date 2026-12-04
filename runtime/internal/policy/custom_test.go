@@ -147,7 +147,7 @@ func TestCustomRulesPrecedeListsAndFollowModes(t *testing.T) {
 		class  Class
 		source string
 	}{
-		{"www.example.com", Direct, "direct-essential"}, {"a.secure.example.com", General, "vpn-required"},
+		{"www.example.com", Direct, CustomDirectSource}, {"a.secure.example.com", General, "vpn-required"},
 		{"example.net", General, "vpn-required"}, {"printer.lan", Local, "local-domains"},
 		{"example.org", General, ""},
 	}

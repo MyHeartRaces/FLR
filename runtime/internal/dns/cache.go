@@ -71,7 +71,8 @@ func (c *Cache) Get(v View, q *mdns.Msg, now time.Time) (*mdns.Msg, bool) {
 	}
 	r := e.message.Copy()
 	r.Id = q.Id
-	age := uint32(now.Sub(e.created) / time.Second)
+	// Round the remaining TTL down so a cached answer fits the original binding.
+	age := uint32((max(0, now.Sub(e.created)) + time.Second - 1) / time.Second)
 	for _, section := range [][]mdns.RR{r.Answer, r.Ns, r.Extra} {
 		for _, rr := range section {
 			if rr.Header().Rrtype == mdns.TypeOPT {

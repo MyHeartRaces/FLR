@@ -102,7 +102,11 @@ def inspect(path, expected=None, require_state=False):
             if member.mode & 0o7000:
                 raise ValueError('special permission bits forbidden')
             if member.isdir():
-                if name in ('etc/flr-runtime', 'etc/flr-runtime/backup', 'etc/flr-runtime/migration-v1') and (member.mode != 0o700 or member.uid != 0 or member.gid != 0):
+                private_dir = (
+                    name in ('etc/flr-runtime', 'etc/flr-runtime/backup', 'etc/flr-runtime/migration-v1')
+                    or name == 'etc/flr-runtime/routing-tunnel'
+                )
+                if private_dir and (member.mode != 0o700 or member.uid != 0 or member.gid != 0):
                     raise ValueError('FLR directory must be root-owned private 0700')
                 if name in protected_ancestors and (member.uid != 0 or member.gid != 0 or member.mode & 0o022):
                     raise ValueError('state ancestor directory must be root-owned and not group/other-writable')

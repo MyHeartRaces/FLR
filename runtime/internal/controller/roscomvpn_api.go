@@ -65,6 +65,7 @@ type downloadRoute struct {
 
 type roscomJob struct {
 	ID       string         `json:"id"`
+	Profile  string         `json:"profile"`
 	Pending  bool           `json:"pending"`
 	Phase    string         `json:"phase"`
 	DryRun   bool           `json:"dry_run"`
@@ -78,6 +79,7 @@ type roscomJob struct {
 type roscomRequest struct {
 	URL          string
 	Profile      []byte
+	Target       string
 	DryRun       bool
 	Route        downloadRoute
 	LocalDomains []policy.Entry
@@ -143,17 +145,18 @@ func (c *Controller) roscomImport(args routingArgs) (any, error) {
 	if busy {
 		return nil, fmt.Errorf("a RoscomVPN import is already running")
 	}
-	req := roscomRequest{URL: args.URL, DryRun: args.DryRun}
+	req := roscomRequest{URL: args.URL, DryRun: args.DryRun, Target: c.routingProfile(args.Profile).name}
 	if args.URL != "" {
 		if _, err := downloadURL(args.URL); err != nil {
 			return nil, err
 		}
 	} else {
-		raw, err := takeStaged(args.Staging, geodata.MaxProfileBytes)
+		raw, target, err := takeStaged(args.Staging, geodata.MaxProfileBytes, args.Profile)
 		if err != nil {
 			return nil, err
 		}
 		req.Profile = raw
+		req.Target = c.routingProfile(target).name
 	}
 	var err error
 	if req.Route, err = c.roscomRoute(); err != nil {
@@ -170,7 +173,7 @@ func (c *Controller) roscomImport(args routingArgs) (any, error) {
 	if _, err = rand.Read(random[:]); err != nil {
 		return nil, fmt.Errorf("import unavailable")
 	}
-	job := &roscomJob{ID: hex.EncodeToString(random[:]), Pending: true, Phase: "queued", DryRun: req.DryRun, Started: time.Now().UTC()}
+	job := &roscomJob{ID: hex.EncodeToString(random[:]), Profile: req.Target, Pending: true, Phase: "queued", DryRun: req.DryRun, Started: time.Now().UTC()}
 	c.mu.Lock()
 	c.roscom = job
 	c.mu.Unlock()
@@ -210,27 +213,30 @@ func (c *Controller) finishRoscom(job *roscomJob, result map[string]any, err err
 }
 
 // takeStaged reads and drops a complete staged upload.
-func takeStaged(id string, limit int) ([]byte, error) {
+func takeStaged(id string, limit int, profile string) ([]byte, string, error) {
 	meta, size, err := staged(id)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	if err = checkStagedProfile(profile, meta.Profile); err != nil {
+		return nil, "", err
 	}
 	defer removeStaging(id)
 	if size != meta.Size {
-		return nil, fmt.Errorf("upload incomplete: %d of %d bytes received", size, meta.Size)
+		return nil, "", fmt.Errorf("upload incomplete: %d of %d bytes received", size, meta.Size)
 	}
 	if meta.Size > int64(limit) {
-		return nil, fmt.Errorf("the profile is larger than %d bytes", limit)
+		return nil, "", fmt.Errorf("the profile is larger than %d bytes", limit)
 	}
 	_, partPath := stagingPaths(id)
 	raw, err := privatefile.Read(partPath, limit)
 	if err != nil {
-		return nil, fmt.Errorf("upload unreadable")
+		return nil, "", fmt.Errorf("upload unreadable")
 	}
 	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != meta.SHA256 {
-		return nil, fmt.Errorf("upload checksum mismatch; start it again")
+		return nil, "", fmt.Errorf("upload checksum mismatch; start it again")
 	}
-	return raw, nil
+	return raw, meta.Profile, nil
 }
 
 func sinceMS(t time.Time) int64 { return time.Since(t).Milliseconds() }
@@ -349,30 +355,36 @@ func (c *Controller) runRoscom(ctx context.Context, job *roscomJob, req roscomRe
 		}
 		defer lock.Close()
 	}
-	apply, err := c.installRoutingPolicy(bundle)
+	target := c.routingProfile(req.Target)
+	apply, err := target.installRoutingPolicy(bundle)
 	if err != nil {
 		return nil, err
 	}
 	timings["install_ms"] = sinceMS(t)
 	timings["total_ms"] = sinceMS(started)
 	result["installed"], result["apply"] = true, apply
-	result["backup_present"] = exists(filepath.Join(c.overlayBackupDir(), "policy.json"))
+	result["backup_present"] = exists(filepath.Join(target.overlayBackupDir(), "policy.json"))
 	return result, nil
 }
 
 // installRoutingPolicy stages, load-checks and installs a policy bundle
 // (custom rules untouched) and applies it. Callers hold adminMu.
-func (c *Controller) installRoutingPolicy(bundle *routingBundle) (routingApply, error) {
+func (c routingProfile) installRoutingPolicy(bundle *routingBundle) (routingApply, error) {
 	candidate, err := c.stageOverlay(bundle)
 	if err != nil {
 		return routingApply{}, err
 	}
 	defer os.RemoveAll(candidate)
+	if err := c.prepareWrite(); err != nil {
+		return routingApply{}, err
+	}
 	_, keep, err := c.installOverlay(candidate)
 	if err != nil {
 		return routingApply{}, err
 	}
-	keep()
+	if err := keep(); err != nil {
+		return routingApply{}, fmt.Errorf("cannot finish the policy import: %w", err)
+	}
 	apply, err := c.applyRouting()
 	if err != nil {
 		return routingApply{}, fmt.Errorf("policy installed, but not applied: %v", err)

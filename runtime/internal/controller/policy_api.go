@@ -61,7 +61,6 @@ var (
 type routingState struct {
 	lastApply    time.Time
 	lastSource   string
-	customErr    string
 	exportKey    string
 	exportData   []byte
 	exportSum    string
@@ -74,6 +73,7 @@ type routingState struct {
 }
 
 type routingArgs struct {
+	Profile  string             `json:"profile,omitempty"`
 	Ruleset  string             `json:"ruleset,omitempty"`
 	Query    string             `json:"query,omitempty"`
 	Offset   int64              `json:"offset,omitempty"`
@@ -105,6 +105,8 @@ type routingBundle struct {
 type routingApply struct {
 	Applied      bool   `json:"applied"`
 	Pending      string `json:"pending,omitempty"`
+	Profile      string `json:"profile"`
+	Inactive     bool   `json:"inactive,omitempty"`
 	Source       string `json:"source"`
 	Mode         string `json:"mode"`
 	OverlayError string `json:"overlay_error,omitempty"`
@@ -115,6 +117,7 @@ type stagingMeta struct {
 	Size    int64     `json:"size"`
 	SHA256  string    `json:"sha256"`
 	Created time.Time `json:"created"`
+	Profile string    `json:"profile,omitempty"`
 }
 
 // decodeRoutingJSON is strict: no duplicate keys, no unknown fields, no
@@ -135,12 +138,12 @@ func decodeRoutingJSON(raw []byte, v any) error {
 	return nil
 }
 
-func (c *Controller) overlayDir() string       { return filepath.Join(c.stateDir, "policy") }
-func (c *Controller) overlayBackupDir() string { return filepath.Join(c.stateDir, overlayBackupName) }
-func (c *Controller) customRulesPath() string  { return filepath.Join(c.stateDir, customRulesFile) }
+func (c routingProfile) overlayDir() string       { return filepath.Join(c.root(), "policy") }
+func (c routingProfile) overlayBackupDir() string { return filepath.Join(c.root(), overlayBackupName) }
+func (c routingProfile) customRulesPath() string  { return filepath.Join(c.root(), customRulesFile) }
 
-func (c *Controller) sourceName(dir string) string {
-	if dir == c.overlayDir() {
+func (c routingProfile) sourceName(dir string) string {
+	if dir != routingImageDir {
 		return "overlay"
 	}
 	return "image"
@@ -156,11 +159,10 @@ func errText(e error) string {
 func exists(path string) bool { _, e := os.Lstat(path); return e == nil }
 
 // readCustomRulesAt returns the stored rules, or the empty list when none are
-// stored. On error the empty list is returned beside it: a broken file never
-// stops routing, it only stops applying the custom rules.
-func readCustomRulesAt(dir string) (*policy.CustomRules, error) {
+// stored. Initialized Tunnel profiles always have their own rules file.
+func readCustomRulesAt(dir string, required bool) (*policy.CustomRules, error) {
 	path := filepath.Join(dir, customRulesFile)
-	if _, e := os.Lstat(path); os.IsNotExist(e) {
+	if _, e := os.Lstat(path); os.IsNotExist(e) && !required {
 		return policy.EmptyCustomRules(), nil
 	}
 	raw, e := privatefile.Read(path, maxCustomRulesBytes)
@@ -177,11 +179,19 @@ func readCustomRulesAt(dir string) (*policy.CustomRules, error) {
 	return &rules, nil
 }
 
-func (c *Controller) readCustomRules() (*policy.CustomRules, error) {
-	return readCustomRulesAt(c.stateDir)
+func (c routingProfile) readCustomRules() (*policy.CustomRules, error) {
+	if c.unseededTunnel() {
+		rules, err := readCustomRulesAt(c.stateDir, false)
+		return legacyTunnelRules(rules), err
+	}
+	return readCustomRulesAt(c.root(), c.name == policy.ModeTunnel)
 }
 
-func (c *Controller) writeCustomRules(rules *policy.CustomRules) error {
+func (c routingProfile) writeCustomRules(rules *policy.CustomRules) error {
+	return writeCustomRulesAt(c.customRulesPath(), rules)
+}
+
+func writeCustomRulesAt(path string, rules *policy.CustomRules) error {
 	raw, e := json.MarshalIndent(rules, "", " ")
 	if e != nil {
 		return e
@@ -190,7 +200,7 @@ func (c *Controller) writeCustomRules(rules *policy.CustomRules) error {
 	if len(raw)+1 > maxCustomRulesBytes {
 		return fmt.Errorf("custom rules exceed %d bytes; shorten comments or remove rules", maxCustomRulesBytes)
 	}
-	if e = privatefile.Write(c.customRulesPath(), append(raw, '\n')); e != nil {
+	if e = privatefile.Write(path, append(raw, '\n')); e != nil {
 		return fmt.Errorf("custom rules could not be saved: %v", e)
 	}
 	return nil
@@ -227,8 +237,7 @@ func (c *Controller) withCustomRules(p *policy.Policy, stateDir string) *policy.
 	if p == nil {
 		return nil
 	}
-	rules, e := readCustomRulesAt(stateDir)
-	c.routing.customErr = errText(e)
+	rules, e := readCustomRulesAt(stateDir, false)
 	if e != nil {
 		c.mu.Lock()
 		c.lastError = e.Error() + "; custom routing rules ignored"
@@ -240,27 +249,38 @@ func (c *Controller) withCustomRules(p *policy.Policy, stateDir string) *policy.
 // applyRouting reloads the installed policy and the custom rules and applies
 // them: at once when the VPN runs (static sets, DNS classifier and bindings),
 // otherwise at the next VPN start. Callers hold adminMu.
-func (c *Controller) applyRouting() (routingApply, error) {
+func (c routingProfile) applyRouting() (routingApply, error) {
 	mode := c.settings.EffectiveRoutingMode()
-	base, dir, overlayErr, err := policy.LoadInstalledAt(c.overlayDir(), routingImageDir)
+	view, result, err := c.loadRoutingPolicy()
 	if err != nil {
-		return routingApply{}, fmt.Errorf("installed routing policy unavailable: %v", err)
+		return routingApply{}, err
 	}
-	rules, customErr := c.readCustomRules()
-	result := routingApply{Source: c.sourceName(dir), Mode: mode, OverlayError: errText(overlayErr), CustomError: errText(customErr)}
-	c.routing.customErr = result.CustomError
+	result.Mode = mode
+	result.Inactive = profileForMode(mode) != c.name
+	// Preserve the legacy reload in Direct so the boot guard stays in sync.
+	reloadSelected := !result.Inactive || (mode == policy.ModeDirect && c.name == policy.ModeSplit)
+	if c.live {
+		c.mu.Lock()
+		if c.name == policy.ModeTunnel {
+			c.tunnelPolicy = view
+		} else {
+			c.basePolicy = view
+		}
+		// If a switch is pending, the operator can return to the applied
+		// profile. Its pending edit still needs publication in that case.
+		if c.vpnStarted && (reloadSelected || profileForMode(c.appliedMode) == c.name) {
+			c.routingDirty = true
+		}
+		c.mu.Unlock()
+	}
+	if !reloadSelected {
+		result.Pending = "saved for when this routing profile is selected"
+		return result, nil
+	}
 	if !c.live {
 		result.Pending = "controller not running; the next start uses this configuration"
 		return result, nil
 	}
-	c.mu.Lock()
-	c.basePolicy = base.WithCustom(rules)
-	if c.vpnStarted {
-		// Re-render through the routing mode reconcile path even though the
-		// mode itself is unchanged.
-		c.routingDirty = true
-	}
-	c.mu.Unlock()
 	if !c.vpnStarted {
 		result.Pending = "VPN not running; it starts with this configuration"
 		return result, nil
@@ -277,14 +297,56 @@ func (c *Controller) applyRouting() (routingApply, error) {
 	return result, nil
 }
 
+func (c routingProfile) loadInstalled() (*policy.Policy, string, error, error) {
+	dir := c.overlayDir()
+	if c.name != policy.ModeTunnel {
+		return policy.LoadInstalledAt(dir, routingImageDir)
+	}
+	if c.unseededTunnel() {
+		return c.routingProfile(policy.ModeSplit).loadInstalled()
+	}
+	source := c.policySource()
+	if source == "pending" || exists(filepath.Join(c.root(), tunnelPolicySwapDir)) {
+		p, err := policy.Load(routingImageDir)
+		return p, routingImageDir, fmt.Errorf("Tunnel policy change interrupted; restore its backup or import a policy"), err
+	}
+	p, loaded, overlayErr, err := policy.LoadInstalledAt(dir, routingImageDir)
+	if err == nil && overlayErr == nil && loaded == routingImageDir && source != "image" {
+		overlayErr = fmt.Errorf("Tunnel policy overlay missing; restore its backup or import a policy")
+	}
+	return p, loaded, overlayErr, err
+}
+
+func (c routingProfile) loadRoutingPolicy() (*policy.Policy, routingApply, error) {
+	base, dir, overlayErr, err := c.loadInstalled()
+	if err != nil {
+		return nil, routingApply{}, fmt.Errorf("installed routing policy unavailable: %v", err)
+	}
+	rules, customErr := c.readCustomRules()
+	view := base.WithCustom(rules)
+	if c.name == policy.ModeTunnel {
+		switch {
+		case overlayErr != nil || customErr != nil:
+			// A damaged profile must not send formerly protected traffic
+			// directly while the owner repairs its files.
+			view = view.ForMode(policy.ModeFull)
+		case c.unseededTunnel():
+			view = view.ForMode(policy.ModeTunnel)
+		default:
+			view = view.ForTunnelProfile()
+		}
+	}
+	return view, routingApply{Profile: c.name, Source: c.sourceName(dir), OverlayError: errText(overlayErr), CustomError: errText(customErr)}, nil
+}
+
 // installedDir is the directory the installed policy loads from (overlay or
 // image) and the overlay error, if the overlay was refused.
-func (c *Controller) installedDir() (string, string, error) {
+func (c routingProfile) installedDir() (string, string, error) {
 	key := c.routingFingerprint()
 	if key == c.routing.installedKey && c.routing.installedDir != "" {
 		return c.routing.installedDir, c.routing.overlayLoad, nil
 	}
-	_, dir, overlayErr, err := policy.LoadInstalledAt(c.overlayDir(), routingImageDir)
+	_, dir, overlayErr, err := c.loadInstalled()
 	if err != nil {
 		return "", "", fmt.Errorf("installed routing policy unavailable: %v", err)
 	}
@@ -306,22 +368,29 @@ func (c *Controller) handleRoutingAPI(r control.APIRequest) (any, bool, error) {
 	if (args.URL != "" || args.DryRun) && r.Operation != "routing-roscomvpn-import" {
 		return nil, true, fmt.Errorf("invalid routing arguments: url and dry_run belong to routing-roscomvpn-import")
 	}
+	if !validRoutingProfile(args.Profile) {
+		return nil, true, fmt.Errorf("routing profile must be split or tunnel")
+	}
+	target := c.routingProfile(args.Profile)
 	var result any
 	var err error
 	switch r.Operation {
 	case "routing-policy":
-		result, err = c.routingOverview()
+		result, err = target.routingOverview()
 	case "routing-entries":
-		result, err = c.routingEntries(args)
+		result, err = target.routingEntries(args)
 	case "routing-rules":
-		result, err = c.routingRules(args)
+		result, err = target.routingRules(args)
 	case "routing-rule-add", "routing-rule-update", "routing-rule-delete":
-		result, err = c.routingRuleEdit(r.Operation, args)
+		result, err = target.routingRuleEdit(r.Operation, args)
 	case "routing-apply":
-		apply, e := c.applyRouting()
+		if err = target.prepareWrite(); err != nil {
+			break
+		}
+		apply, e := target.applyRouting()
 		result, err = map[string]any{"apply": apply}, e
 	case "routing-export":
-		result, err = c.routingExport(args)
+		result, err = target.routingExport(args)
 	case "routing-import-begin":
 		result, err = c.routingImportBegin(args)
 	case "routing-import-chunk":
@@ -332,10 +401,19 @@ func (c *Controller) handleRoutingAPI(r control.APIRequest) (any, bool, error) {
 		if !stagingIDRE.MatchString(args.Staging) {
 			return nil, true, fmt.Errorf("invalid staging ID")
 		}
+		if args.Profile != "" {
+			meta, _, e := staged(args.Staging)
+			if e != nil {
+				return nil, true, e
+			}
+			if e = checkStagedProfile(args.Profile, meta.Profile); e != nil {
+				return nil, true, e
+			}
+		}
 		removeStaging(args.Staging)
 		result = map[string]bool{"aborted": true}
 	case "routing-reset", "routing-restore-backup":
-		result, err = c.routingOverlaySwap(r.Operation, args)
+		result, err = target.routingOverlaySwap(r.Operation, args)
 	case "routing-roscomvpn-import":
 		result, err = c.roscomImport(args)
 	case "routing-roscomvpn-status":
@@ -349,7 +427,7 @@ func (c *Controller) handleRoutingAPI(r control.APIRequest) (any, bool, error) {
 	return result, true, nil
 }
 
-func (c *Controller) routingOverview() (any, error) {
+func (c routingProfile) routingOverview() (any, error) {
 	mode := c.settings.EffectiveRoutingMode()
 	dir, overlayErr, err := c.installedDir()
 	if err != nil {
@@ -369,11 +447,24 @@ func (c *Controller) routingOverview() (any, error) {
 		live["pending"] = true
 	}
 	c.mu.RUnlock()
-	rulesets := []map[string]any{}
-	for _, rs := range info.Rulesets {
-		rulesets = append(rulesets, map[string]any{"name": rs.Name, "class": rs.Class, "counts": rs.Counts, "total": rs.Total, "bytes": rs.Bytes, "meta": rs.Meta, "error": rs.Error, "active": policy.ActiveInMode(rs.Name, activeMode)})
+	profileActive := profileForMode(activeMode) == c.name
+	viewMode := c.name
+	if profileActive {
+		viewMode = activeMode
 	}
 	rules, customErr := c.readCustomRules()
+	tunnelLists := c.name == policy.ModeTunnel && overlayErr == "" && customErr == nil
+	if c.name == policy.ModeTunnel && !tunnelLists {
+		viewMode = policy.ModeFull
+	}
+	rulesets := []map[string]any{}
+	for _, rs := range info.Rulesets {
+		if c.excludedFromSeed(rs.Name) {
+			rs = policy.RulesetInfo{Name: rs.Name, Class: rs.Class, Counts: map[string]int{}, Bytes: int64(len(emptyRoutingRuleset))}
+		}
+		active := tunnelLists || policy.ActiveInMode(rs.Name, viewMode)
+		rulesets = append(rulesets, map[string]any{"name": rs.Name, "class": rs.Class, "counts": rs.Counts, "total": rs.Total, "bytes": rs.Bytes, "meta": rs.Meta, "error": rs.Error, "active": active})
+	}
 	summary := map[string]int{"total": len(rules.Rules), "enabled": 0, "vpn": 0, "direct": 0}
 	for _, rule := range rules.Rules {
 		if rule.Enabled {
@@ -385,18 +476,20 @@ func (c *Controller) routingOverview() (any, error) {
 		live["last_apply"] = c.routing.lastApply
 		live["last_apply_source"] = c.routing.lastSource
 	}
-	if c.routing.customErr != "" {
-		live["custom_rules_error"] = c.routing.customErr
+	if profileActive && customErr != nil {
+		live["custom_rules_error"] = errText(customErr)
 	}
 	return map[string]any{
 		"mode":            mode,
+		"profile":         c.name,
+		"profile_active":  profileActive,
 		"source":          c.sourceName(dir),
 		"overlay_present": exists(filepath.Join(c.overlayDir(), "policy.json")),
 		"overlay_error":   overlayErr,
 		"backup_present":  exists(filepath.Join(c.overlayBackupDir(), "policy.json")),
 		"policy":          info.Meta,
 		"rulesets":        rulesets,
-		"custom_rules":    map[string]any{"summary": summary, "revision": rules.Revision(), "error": errText(customErr)},
+		"custom_rules":    map[string]any{"summary": summary, "revision": c.revision(rules), "error": errText(customErr)},
 		"live":            live,
 		"limits":          map[string]int{"max_rules": policy.MaxCustomRules, "max_comment": policy.MaxCustomComment, "chunk_bytes": routingChunkBytes, "max_bundle_bytes": maxRoutingBundle, "page_limit": maxRoutingPage},
 	}, nil
@@ -417,7 +510,7 @@ func pageBounds(args routingArgs) (int, int, string, error) {
 	return int(args.Offset), limit, query, nil
 }
 
-func (c *Controller) routingEntries(args routingArgs) (any, error) {
+func (c routingProfile) routingEntries(args routingArgs) (any, error) {
 	if !policy.ValidRuleset(args.Ruleset) {
 		return nil, fmt.Errorf("unknown ruleset")
 	}
@@ -429,9 +522,12 @@ func (c *Controller) routingEntries(args routingArgs) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := policy.RulesetEntries(dir, args.Ruleset)
-	if err != nil {
-		return nil, fmt.Errorf("ruleset unreadable: %v", err)
+	var entries []policy.Entry
+	if !c.excludedFromSeed(args.Ruleset) {
+		entries, err = policy.RulesetEntries(dir, args.Ruleset)
+		if err != nil {
+			return nil, fmt.Errorf("ruleset unreadable: %v", err)
+		}
 	}
 	matched := entries
 	if query != "" {
@@ -446,16 +542,20 @@ func (c *Controller) routingEntries(args routingArgs) (any, error) {
 	if offset < len(matched) {
 		page = matched[offset:min(offset+limit, len(matched))]
 	}
-	return map[string]any{"ruleset": args.Ruleset, "source": c.sourceName(dir), "total": len(entries), "matched": len(matched), "offset": offset, "entries": page}, nil
+	return map[string]any{"profile": c.name, "ruleset": args.Ruleset, "source": c.sourceName(dir), "total": len(entries), "matched": len(matched), "offset": offset, "entries": page}, nil
 }
 
 // routingBase is the installed policy for annotations: the running base when
 // the controller runs, otherwise the policy on disk.
-func (c *Controller) routingBase() *policy.Policy {
-	if c.basePolicy != nil {
-		return c.basePolicy
+func (c routingProfile) routingBase() *policy.Policy {
+	base := c.basePolicy
+	if c.name == policy.ModeTunnel {
+		base = c.tunnelPolicy
 	}
-	p, _, _, e := policy.LoadInstalledAt(c.overlayDir(), routingImageDir)
+	if base != nil {
+		return base
+	}
+	p, _, _, e := c.loadInstalled()
 	if e != nil {
 		return nil
 	}
@@ -482,7 +582,7 @@ func ruleIsLocal(base *policy.Policy, rule policy.CustomRule) bool {
 	return false
 }
 
-func (c *Controller) routingRules(args routingArgs) (any, error) {
+func (c routingProfile) routingRules(args routingArgs) (any, error) {
 	offset, limit, query, err := pageBounds(args)
 	if err != nil {
 		return nil, err
@@ -503,15 +603,15 @@ func (c *Controller) routingRules(args routingArgs) (any, error) {
 	for i := offset; i < len(matched) && i < offset+limit; i++ {
 		page = append(page, listed{matched[i], ruleIsLocal(base, matched[i])})
 	}
-	return map[string]any{"revision": rules.Revision(), "total": len(rules.Rules), "matched": len(matched), "offset": offset, "rules": page, "error": errText(readErr)}, nil
+	return map[string]any{"profile": c.name, "revision": c.revision(rules), "total": len(rules.Rules), "matched": len(matched), "offset": offset, "rules": page, "error": errText(readErr)}, nil
 }
 
-func (c *Controller) routingRuleEdit(op string, args routingArgs) (any, error) {
+func (c routingProfile) routingRuleEdit(op string, args routingArgs) (any, error) {
 	rules, err := c.readCustomRules()
 	if err != nil {
 		return nil, fmt.Errorf("%v; replace the file with a custom rules import", err)
 	}
-	if args.Revision != rules.Revision() {
+	if args.Revision != c.revision(rules) {
 		return nil, fmt.Errorf("routing rules changed; refresh before repeating the action")
 	}
 	var saved *policy.CustomRule
@@ -553,6 +653,9 @@ func (c *Controller) routingRuleEdit(op string, args routingArgs) (any, error) {
 			saved = &rules.Rules[i]
 		}
 	}
+	if e := c.prepareWrite(); e != nil {
+		return nil, e
+	}
 	if e := c.writeCustomRules(rules); e != nil {
 		return nil, e
 	}
@@ -560,15 +663,25 @@ func (c *Controller) routingRuleEdit(op string, args routingArgs) (any, error) {
 	if e != nil {
 		return nil, fmt.Errorf("rules saved, but not applied: %v", e)
 	}
-	return map[string]any{"revision": rules.Revision(), "rule": saved, "total": len(rules.Rules), "apply": apply}, nil
+	return map[string]any{"profile": c.name, "revision": c.revision(rules), "rule": saved, "total": len(rules.Rules), "apply": apply}, nil
 }
 
 // routingFingerprint changes whenever a file the export reads changes.
-func (c *Controller) routingFingerprint() string {
+func (c routingProfile) routingFingerprint() string {
 	h := sha256.New()
+	fmt.Fprintln(h, c.name)
 	paths := []string{c.customRulesPath()}
-	for _, dir := range []string{c.overlayDir(), routingImageDir} {
-		paths = append(paths, filepath.Join(dir, "policy.json"))
+	dirs := []string{c.overlayDir(), routingImageDir}
+	if c.name == policy.ModeTunnel {
+		paths = append(paths, filepath.Join(c.root(), tunnelPolicySourceFile), filepath.Join(c.root(), tunnelPolicySwapDir))
+	}
+	if c.unseededTunnel() {
+		full := c.routingProfile(policy.ModeSplit)
+		dirs = append(dirs, full.overlayDir())
+		paths = append(paths, full.customRulesPath())
+	}
+	for _, dir := range dirs {
+		paths = append(paths, dir, filepath.Join(dir, "policy.json"))
 		for _, name := range policy.RulesetNames() {
 			paths = append(paths, filepath.Join(dir, "rulesets", name+".json"))
 		}
@@ -583,9 +696,21 @@ func (c *Controller) routingFingerprint() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func readRoutingJSONFile(path string) (json.RawMessage, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > policy.MaxPolicyFileBytes {
+		return nil, fmt.Errorf("%s unreadable", filepath.Base(path))
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !json.Valid(raw) {
+		return nil, fmt.Errorf("%s unreadable", filepath.Base(path))
+	}
+	return raw, nil
+}
+
 // routingBundleBytes builds the export of the effective configuration: the
 // installed policy in use (overlay or image) and the custom rules.
-func (c *Controller) routingBundleBytes() ([]byte, string, string, error) {
+func (c routingProfile) routingBundleBytes() ([]byte, string, string, error) {
 	key := c.routingFingerprint()
 	if key == c.routing.exportKey && c.routing.exportData != nil {
 		return c.routing.exportData, c.routing.exportSum, c.routing.exportSource, nil
@@ -599,22 +724,15 @@ func (c *Controller) routingBundleBytes() ([]byte, string, string, error) {
 		return nil, "", "", err
 	}
 	bundle := routingBundle{Format: routingBundleFormat, Version: routingBundleVersion, Source: c.sourceName(dir), Rulesets: map[string]json.RawMessage{}, CustomRules: rules}
-	read := func(path string) (json.RawMessage, error) {
-		info, e := os.Lstat(path)
-		if e != nil || !info.Mode().IsRegular() || info.Size() > policy.MaxPolicyFileBytes {
-			return nil, fmt.Errorf("%s unreadable", filepath.Base(path))
-		}
-		raw, e := os.ReadFile(path)
-		if e != nil || !json.Valid(raw) {
-			return nil, fmt.Errorf("%s unreadable", filepath.Base(path))
-		}
-		return raw, nil
-	}
-	if bundle.Policy, err = read(filepath.Join(dir, "policy.json")); err != nil {
+	if bundle.Policy, err = readRoutingJSONFile(filepath.Join(dir, "policy.json")); err != nil {
 		return nil, "", "", err
 	}
 	for _, name := range policy.RulesetNames() {
-		if bundle.Rulesets[name], err = read(filepath.Join(dir, "rulesets", name+".json")); err != nil {
+		if c.excludedFromSeed(name) {
+			bundle.Rulesets[name] = json.RawMessage(emptyRoutingRuleset)
+			continue
+		}
+		if bundle.Rulesets[name], err = readRoutingJSONFile(filepath.Join(dir, "rulesets", name+".json")); err != nil {
 			return nil, "", "", err
 		}
 	}
@@ -631,7 +749,7 @@ func (c *Controller) routingBundleBytes() ([]byte, string, string, error) {
 	return data, c.routing.exportSum, bundle.Source, nil
 }
 
-func (c *Controller) routingExport(args routingArgs) (any, error) {
+func (c routingProfile) routingExport(args routingArgs) (any, error) {
 	if args.SHA256 != "" && !sha256RE.MatchString(args.SHA256) {
 		return nil, fmt.Errorf("invalid export checksum")
 	}
@@ -647,7 +765,11 @@ func (c *Controller) routingExport(args routingArgs) (any, error) {
 	}
 	end := min(int(args.Offset)+routingChunkBytes, len(data))
 	chunk := data[args.Offset:end]
-	return map[string]any{"format": routingBundleFormat, "source": source, "size": len(data), "sha256": sum, "offset": args.Offset, "next": end, "more": end < len(data), "data": base64.StdEncoding.EncodeToString(chunk), "filename": "flr-routing.json"}, nil
+	filename := "flr-routing.json"
+	if c.name == policy.ModeTunnel {
+		filename = "flr-routing-tunnel.json"
+	}
+	return map[string]any{"format": routingBundleFormat, "profile": c.name, "source": source, "size": len(data), "sha256": sum, "offset": args.Offset, "next": end, "more": end < len(data), "data": base64.StdEncoding.EncodeToString(chunk), "filename": filename}, nil
 }
 
 func stagingPaths(id string) (string, string) {
@@ -706,7 +828,7 @@ func (c *Controller) routingImportBegin(args routingArgs) (any, error) {
 	}
 	id := hex.EncodeToString(random[:])
 	metaPath, partPath := stagingPaths(id)
-	meta, _ := json.Marshal(stagingMeta{Size: args.Size, SHA256: args.SHA256, Created: time.Now().UTC()})
+	meta, _ := json.Marshal(stagingMeta{Size: args.Size, SHA256: args.SHA256, Created: time.Now().UTC(), Profile: args.Profile})
 	if e := privatefile.Write(metaPath, meta); e != nil {
 		return nil, fmt.Errorf("import staging unavailable")
 	}
@@ -717,6 +839,20 @@ func (c *Controller) routingImportBegin(args routingArgs) (any, error) {
 	}
 	f.Close()
 	return map[string]any{"staging_id": id, "size": args.Size, "chunk_bytes": routingChunkBytes}, nil
+}
+
+// Omitted profile on a continuation uses the profile bound at begin.
+func checkStagedProfile(request, stored string) error {
+	if !validRoutingProfile(stored) {
+		return fmt.Errorf("invalid stored routing import profile")
+	}
+	if stored == "" {
+		stored = policy.ModeSplit
+	}
+	if request != "" && request != stored {
+		return fmt.Errorf("routing import belongs to profile %s", stored)
+	}
+	return nil
 }
 
 // staged returns the metadata and current size of a staged import.
@@ -744,6 +880,9 @@ func staged(id string) (stagingMeta, int64, error) {
 func (c *Controller) routingImportChunk(args routingArgs) (any, error) {
 	meta, size, err := staged(args.Staging)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkStagedProfile(args.Profile, meta.Profile); err != nil {
 		return nil, err
 	}
 	if args.Offset != size {
@@ -823,7 +962,7 @@ func parseRoutingImport(raw []byte) (*routingBundle, error) {
 
 // stageOverlay writes a candidate overlay next to the live one and loads it
 // with the controller's own loader.
-func (c *Controller) stageOverlay(b *routingBundle) (string, error) {
+func (c routingProfile) stageOverlay(b *routingBundle) (string, error) {
 	leftovers, _ := filepath.Glob(filepath.Join(c.stateDir, ".policy-import-*"))
 	for _, path := range leftovers {
 		os.RemoveAll(path)
@@ -854,12 +993,16 @@ func (c *Controller) stageOverlay(b *routingBundle) (string, error) {
 		os.RemoveAll(dir)
 		return "", fmt.Errorf("policy rejected: %v", err)
 	}
+	if err = privatefile.SyncDir(dir); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
 	return dir, nil
 }
 
-// installOverlay replaces the overlay with candidate and keeps the previous
-// overlay as the backup. It returns an undo function for a later failure.
-func (c *Controller) installOverlay(candidate string) (func(), func(), error) {
+// installOverlay stages the new overlay and keeps the previous one as the
+// backup. Callers must finish or undo after writing any bundled custom rules.
+func (c routingProfile) installOverlay(candidate string) (func(), func() error, error) {
 	overlay, backup := c.overlayDir(), c.overlayBackupDir()
 	for _, path := range []string{overlay, backup} {
 		if e := privatefile.SafePath(path); e != nil {
@@ -867,6 +1010,10 @@ func (c *Controller) installOverlay(candidate string) (func(), func(), error) {
 		}
 	}
 	had := exists(overlay)
+	previousSource := c.policySource()
+	if previousSource == "" {
+		previousSource = "overlay"
+	}
 	// The old backup is set aside, not deleted, until the whole import has
 	// succeeded (keep), so a failed import loses no recovery point.
 	old := backup + ".old"
@@ -881,38 +1028,53 @@ func (c *Controller) installOverlay(candidate string) (func(), func(), error) {
 			}
 			hadBackup = true
 		}
+	}
+	restoreBackup := func() {
+		if hadBackup {
+			os.Rename(old, backup)
+		}
+	}
+	// A crash can leave no active overlay or a new overlay without its
+	// accompanying custom rules. Keep Tunnel protected in either case.
+	if e := c.recordPolicySource("pending"); e != nil {
+		restoreBackup()
+		return nil, nil, e
+	}
+	if had {
 		if e := os.Rename(overlay, backup); e != nil {
-			if hadBackup {
-				os.Rename(old, backup)
-			}
+			restoreBackup()
+			c.finishPolicySource(previousSource)
 			return nil, nil, fmt.Errorf("cannot keep the previous overlay as a backup")
 		}
 	}
+	restoreOverlay := func() bool {
+		if had && os.Rename(backup, overlay) != nil {
+			return false // Leave the pending state and both backups for recovery.
+		}
+		restoreBackup()
+		return true
+	}
 	if e := os.Rename(candidate, overlay); e != nil {
-		if had {
-			os.Rename(backup, overlay)
-			if hadBackup {
-				os.Rename(old, backup)
-			}
+		if restoreOverlay() {
+			c.finishPolicySource(previousSource)
 		}
 		return nil, nil, fmt.Errorf("cannot install the policy overlay")
 	}
-	privatefile.SyncDir(c.stateDir)
 	undo := func() {
-		os.RemoveAll(overlay)
-		if had {
-			os.Rename(backup, overlay)
-			if hadBackup {
-				os.Rename(old, backup)
-			}
+		// The custom rules rename may already have happened before its
+		// fsync failed. Leave Tunnel pending if we cannot restore that file.
+		if os.RemoveAll(overlay) == nil && restoreOverlay() {
+			privatefile.SyncDir(c.root())
 		}
-		privatefile.SyncDir(c.stateDir)
 	}
-	keep := func() {
+	finish := func() error {
+		if e := c.finishPolicySource("overlay"); e != nil {
+			return e
+		}
 		os.RemoveAll(old)
-		privatefile.SyncDir(c.stateDir)
+		return nil
 	}
-	return undo, keep, nil
+	return undo, finish, nil
 }
 
 func (c *Controller) routingImportCommit(args routingArgs) (any, error) {
@@ -920,7 +1082,11 @@ func (c *Controller) routingImportCommit(args routingArgs) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkStagedProfile(args.Profile, meta.Profile); err != nil {
+		return nil, err
+	}
 	defer removeStaging(args.Staging)
+	target := c.routingProfile(meta.Profile)
 	if size != meta.Size {
 		return nil, fmt.Errorf("import incomplete: %d of %d bytes received", size, meta.Size)
 	}
@@ -944,43 +1110,51 @@ func (c *Controller) routingImportCommit(args routingArgs) (any, error) {
 	}
 	candidate := ""
 	if len(bundle.Policy) > 0 {
-		if candidate, err = c.stageOverlay(bundle); err != nil {
+		if candidate, err = target.stageOverlay(bundle); err != nil {
 			return nil, err
 		}
 		defer os.RemoveAll(candidate)
 	}
+	if err = target.prepareWrite(); err != nil {
+		return nil, err
+	}
 	imported := map[string]any{"policy": candidate != ""}
 	if candidate != "" {
-		undo, keep, e := c.installOverlay(candidate)
+		undo, keep, e := target.installOverlay(candidate)
 		if e != nil {
 			return nil, e
 		}
 		if bundle.CustomRules != nil {
-			if e = c.writeCustomRules(bundle.CustomRules); e != nil {
+			if e = target.writeCustomRules(bundle.CustomRules); e != nil {
 				undo()
 				return nil, e
 			}
 		}
-		keep()
-	} else if err = c.writeCustomRules(bundle.CustomRules); err != nil {
+		if e = keep(); e != nil {
+			return nil, fmt.Errorf("cannot finish the policy import: %w", e)
+		}
+	} else if err = target.writeCustomRules(bundle.CustomRules); err != nil {
 		return nil, err
 	}
 	if bundle.CustomRules != nil {
 		imported["custom_rules"] = len(bundle.CustomRules.Rules)
 	}
-	apply, err := c.applyRouting()
+	apply, err := target.applyRouting()
 	if err != nil {
 		return nil, fmt.Errorf("import saved, but not applied: %v", err)
 	}
-	return map[string]any{"imported": imported, "apply": apply}, nil
+	return map[string]any{"imported": imported, "apply": apply, "backup_present": exists(target.overlayBackupDir())}, nil
 }
 
 // routingOverlaySwap removes the overlay (reset: the image default applies,
 // the overlay becomes the backup) or brings the backup back (restore: the
 // current overlay, if any, becomes the backup).
-func (c *Controller) routingOverlaySwap(op string, args routingArgs) (any, error) {
+func (c routingProfile) routingOverlaySwap(op string, args routingArgs) (any, error) {
 	if !args.Accepted {
 		return nil, fmt.Errorf("explicit confirmation required")
+	}
+	if err := c.prepareWrite(); err != nil {
+		return nil, err
 	}
 	overlay, backup := c.overlayDir(), c.overlayBackupDir()
 	for _, path := range []string{overlay, backup} {
@@ -988,16 +1162,27 @@ func (c *Controller) routingOverlaySwap(op string, args routingArgs) (any, error
 			return nil, e
 		}
 	}
+	previousSource := c.policySource()
+	if previousSource == "" {
+		previousSource = "overlay"
+	}
+	source := "overlay"
 	if op == "routing-reset" {
 		if !exists(overlay) {
 			return nil, fmt.Errorf("no private policy overlay is installed")
 		}
+		if e := c.recordPolicySource("pending"); e != nil {
+			return nil, e
+		}
 		if e := os.RemoveAll(backup); e != nil {
+			c.finishPolicySource(previousSource)
 			return nil, fmt.Errorf("cannot replace the overlay backup")
 		}
 		if e := os.Rename(overlay, backup); e != nil {
+			c.finishPolicySource(previousSource)
 			return nil, fmt.Errorf("cannot move the overlay to the backup")
 		}
+		source = "image"
 	} else {
 		if !exists(backup) {
 			return nil, fmt.Errorf("no overlay backup exists")
@@ -1005,27 +1190,40 @@ func (c *Controller) routingOverlaySwap(op string, args routingArgs) (any, error
 		if _, e := policy.Load(backup); e != nil {
 			return nil, fmt.Errorf("overlay backup rejected: %v", e)
 		}
+		if e := c.recordPolicySource("pending"); e != nil {
+			return nil, e
+		}
 		if exists(overlay) {
-			swap, e := os.MkdirTemp(c.stateDir, ".policy-swap-")
-			if e != nil {
+			swap := filepath.Join(c.root(), tunnelPolicySwapDir)
+			if c.name != policy.ModeTunnel {
+				temp, e := os.MkdirTemp(c.root(), ".policy-swap-")
+				if e != nil {
+					return nil, fmt.Errorf("cannot restore the overlay backup")
+				}
+				os.Remove(temp)
+				swap = temp
+			}
+			if e := os.Rename(overlay, swap); e != nil {
+				c.finishPolicySource(previousSource)
 				return nil, fmt.Errorf("cannot restore the overlay backup")
 			}
-			os.Remove(swap)
-			if e = os.Rename(overlay, swap); e != nil {
+			if e := os.Rename(backup, overlay); e != nil {
+				if os.Rename(swap, overlay) == nil {
+					c.finishPolicySource(previousSource)
+				}
 				return nil, fmt.Errorf("cannot restore the overlay backup")
 			}
-			if e = os.Rename(backup, overlay); e != nil {
-				os.Rename(swap, overlay)
-				return nil, fmt.Errorf("cannot restore the overlay backup")
-			}
-			if e = os.Rename(swap, backup); e != nil {
+			if e := os.Rename(swap, backup); e != nil {
 				return nil, fmt.Errorf("overlay restored, but the replaced overlay stays in %s", filepath.Base(swap))
 			}
 		} else if e := os.Rename(backup, overlay); e != nil {
+			c.finishPolicySource(previousSource)
 			return nil, fmt.Errorf("cannot restore the overlay backup")
 		}
 	}
-	privatefile.SyncDir(c.stateDir)
+	if e := c.finishPolicySource(source); e != nil {
+		return nil, e
+	}
 	apply, err := c.applyRouting()
 	if err != nil {
 		return nil, fmt.Errorf("overlay changed, but not applied: %v", err)

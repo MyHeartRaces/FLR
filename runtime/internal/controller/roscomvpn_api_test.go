@@ -130,8 +130,8 @@ func overlayStatus(t *testing.T, dir string) string {
 
 func TestRoscomVPNDryRunChangesNothing(t *testing.T) {
 	c, f := roscomAdmin(t)
-	writeRoutingPolicy(t, c.overlayDir(), "synthetic-overlay", overlayRulesets(2))
-	before := c.routingFingerprint()
+	writeRoutingPolicy(t, c.routingProfile("").overlayDir(), "synthetic-overlay", overlayRulesets(2))
+	before := c.routingProfile("").routingFingerprint()
 	res := mustRouting(t, c, "routing-roscomvpn-import", map[string]any{"url": "https://profiles.example.com/DEFAULT.JSON", "dry_run": true})
 	if res["installed"] != false || res["dry_run"] != true || res["pending"] != false || res["download_path"] != "wan" || res["apply"] != nil {
 		t.Fatalf("dry run: %v", res)
@@ -150,26 +150,26 @@ func TestRoscomVPNDryRunChangesNothing(t *testing.T) {
 	if len(report["not_applied"].([]any)) < 3 || len(report["skipped"].([]any)) != 1 {
 		t.Fatalf("report issues %v / %v", report["not_applied"], report["skipped"])
 	}
-	if c.routingFingerprint() != before || overlayStatus(t, c.overlayDir()) != "synthetic-overlay" || exists(c.overlayBackupDir()) {
+	if c.routingProfile("").routingFingerprint() != before || overlayStatus(t, c.routingProfile("").overlayDir()) != "synthetic-overlay" || exists(c.routingProfile("").overlayBackupDir()) {
 		t.Fatal("a dry run changed the installed policy")
 	}
 	if _, err := routingCall(t, c, "routing-roscomvpn-import", map[string]any{"url": "https://profiles.example.com/DEFAULT.JSON"}); err == nil || !strings.Contains(err.Error(), "confirmation") {
 		t.Fatalf("install without confirmation: %v", err)
 	}
-	if c.routingFingerprint() != before {
+	if c.routingProfile("").routingFingerprint() != before {
 		t.Fatal("refused import changed files")
 	}
 }
 
 func TestRoscomVPNImportInstallsLiveKeepsBackupAndCustomRules(t *testing.T) {
 	c, f := roscomAdmin(t)
-	writeRoutingPolicy(t, c.overlayDir(), "synthetic-overlay", overlayRulesets(2))
+	writeRoutingPolicy(t, c.routingProfile("").overlayDir(), "synthetic-overlay", overlayRulesets(2))
 	applied, _, _ := liveRouting(t, c)
 	c.selection.General = contract.AWG
 	if _, err := routingCall(t, c, "routing-rule-add", map[string]any{"revision": revision(t, c), "rule": map[string]any{"value": "custom.example.org", "mode": "direct", "enabled": true}}); err != nil {
 		t.Fatal(err)
 	}
-	rules, _ := c.readCustomRules()
+	rules, _ := c.routingProfile("").readCustomRules()
 	res := mustRouting(t, c, "routing-roscomvpn-import", map[string]any{"url": "https://profiles.example.com/DEFAULT.JSON", "accepted": true})
 	if res["installed"] != true || res["download_path"] != "vpn-awg" || res["backup_present"] != true || res["apply"].(map[string]any)["applied"] != true {
 		t.Fatalf("import: %v", res)
@@ -179,10 +179,10 @@ func TestRoscomVPNImportInstallsLiveKeepsBackupAndCustomRules(t *testing.T) {
 			t.Fatalf("download left the VPN: %v", f.routes)
 		}
 	}
-	if overlayStatus(t, c.overlayDir()) != "imported-roscomvpn" || overlayStatus(t, c.overlayBackupDir()) != "synthetic-overlay" {
+	if overlayStatus(t, c.routingProfile("").overlayDir()) != "imported-roscomvpn" || overlayStatus(t, c.routingProfile("").overlayBackupDir()) != "synthetic-overlay" {
 		t.Fatal("overlay or backup wrong")
 	}
-	after, _ := c.readCustomRules()
+	after, _ := c.routingProfile("").readCustomRules()
 	if after.Revision() != rules.Revision() {
 		t.Fatal("custom rules changed")
 	}
@@ -201,7 +201,7 @@ func TestRoscomVPNImportInstallsLiveKeepsBackupAndCustomRules(t *testing.T) {
 	}
 	// The previous overlay comes back with Restore backup.
 	mustRouting(t, c, "routing-restore-backup", map[string]any{"accepted": true})
-	if overlayStatus(t, c.overlayDir()) != "synthetic-overlay" {
+	if overlayStatus(t, c.routingProfile("").overlayDir()) != "synthetic-overlay" {
 		t.Fatal("restore did not bring the previous overlay back")
 	}
 }
@@ -239,12 +239,12 @@ func TestRoscomVPNStagedDeepLinkAndRefusals(t *testing.T) {
 		t.Error("dry_run accepted by another operation")
 	}
 	// A failed download changes nothing and is reported.
-	before := c.routingFingerprint()
+	before := c.routingProfile("").routingFingerprint()
 	delete(f.files, "https://cdn.example.com/geoip.dat")
 	if _, err := routingCall(t, c, "routing-roscomvpn-import", map[string]any{"url": "https://profiles.example.com/DEFAULT.JSON", "accepted": true}); err == nil || !strings.Contains(err.Error(), "geoip download failed (wan)") {
 		t.Fatalf("failed download: %v", err)
 	}
-	if c.routingFingerprint() != before {
+	if c.routingProfile("").routingFingerprint() != before {
 		t.Fatal("a failed import changed files")
 	}
 	st := mustRouting(t, c, "routing-roscomvpn-status", nil)["job"].(map[string]any)
@@ -314,7 +314,7 @@ func TestRoscomVPNJobDoesNotHoldAdminLockWhileDownloading(t *testing.T) {
 	if st["pending"] != false || st["phase"] != "done" || st["result"].(map[string]any)["installed"] != true {
 		t.Fatalf("job result %v", st)
 	}
-	if overlayStatus(t, c.overlayDir()) != "imported-roscomvpn" {
+	if overlayStatus(t, c.routingProfile("").overlayDir()) != "imported-roscomvpn" {
 		t.Fatal("job did not install")
 	}
 }
@@ -472,7 +472,7 @@ func TestRoscomVPNProvenanceDropsURLSecrets(t *testing.T) {
 		t.Fatalf("result %v", res)
 	}
 	status, _ := json.Marshal(mustRouting(t, c, "routing-roscomvpn-status", nil))
-	policyJSON, err := os.ReadFile(filepath.Join(c.overlayDir(), "policy.json"))
+	policyJSON, err := os.ReadFile(filepath.Join(c.routingProfile("").overlayDir(), "policy.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

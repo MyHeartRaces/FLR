@@ -1,35 +1,32 @@
-> **Update 2026-11-18 (English note).** The sing-box pin is now 1.14.4
-> (upstream commit `c005f353…`) with the random-SNI patch from
-> `client/sing-box-random-sni`, binary version `1.14.4-flr-random-sni.1`,
-> apk version `1.14.4.1` (`build/versions.lock.json`). The 1.14.2 text below
-> is historical. Updates between images: `docs/ENGINE-UPDATES.md`.
+# Engine selection for new images
 
-# Выбор движков для нового образа
+FLR 0.9 resolves upstream versions for each image build.
 
-Sing-box собирается из закреплённых исходников 1.14.2, commit
-`af6e64c3b69e6132ebaee0e1a3d24e93903f6709`, Go 1.26.8, CGO=0,
-tags `with_quic,with_wireguard,with_utls,with_gvisor`. Receipt содержит SHA исходников,
-go.mod/go.sum, обеих статических целей ARM64/AMD64 и фактически связанных
-модулей. Официальный prebuilt не заменяет эту сборку при ошибке или обновлении
-resolver. Смена закреплённого исходника требует нового проверенного pin.
+- **OpenWrt** follows the official stable release for the Flint 2 target.
+  The build resolves the matching SDK and ImageBuilder by digest and verifies
+  the target profile, kernel ABI and feed commits.
+- **Go** follows the current stable compiler. `go.mod` sets the controller's
+  minimum version and records its module dependencies.
+- **sing-box** follows the official stable source release. The build compares
+  the archive with its Git tree, applies the FLR patch at verified anchors,
+  runs the patch tests, and checks production-generated configurations with
+  the matching AMD64 build. The image uses the matching static ARM64 build.
+- **Xray, wstunnel, zapret2 and AmneziaWG** select the newest eligible release
+  that passes their existing checks. AmneziaWG matches module and tools UAPI
+  and accepts numeric module tag revisions.
 
-Для Xray, wstunnel, zapret2 и AWG при каждой CI-сборке выбираются последние
-совместимые стабильные официальные выпуски и исходники module/tools. Числа
-в `build/versions.lock.json` служат записью предыдущего состава для повторно
-проверяемого fallback; это не верхняя граница версий. Рецепты пакетов получают
-выбранные версии, commit и SHA256 из созданного для этой сборки lock-файла.
-Платформа OpenWrt, SDK/ImageBuilder, kernel ABI, feeds, Go и Actions сохраняют
-свои точные pins.
+The source lock contains historical build inputs and package layout
+contracts. Each run records the selected release tags, exact source commits
+and artifact hashes. Release candidates, preview builds and mutable download
+references are excluded. API, digest and unclassified build failures stop
+the release. A recognized native compatibility rejection can advance to an
+older upstream candidate for the prebuilt engines. The patched sing-box
+source build and OpenWrt use the current stable release and fail the run if
+it cannot be validated.
 
-Выбор ограничен восемью новейшими стабильными кандидатами и исходной записью
-fallback. История запрашивается страницами по два выпуска, не более 16 страниц;
-предел JSON-ответа остаётся 8 MiB. Для AWG-модуля используются числовые официальные tags: этот проект
-не публикует GitHub Releases. Nightly, draft и prerelease не выбираются.
-Несовместимость фиксируется с причиной; следующий кандидат проходит те же
-проверки. Ошибки API, сети, digest или среды исполнения останавливают сборку.
-Если SDK не собрал предварительно выбранную пару AWG, сборка завершается
-ошибкой; такой сбой не объявляется несовместимостью без установленной причины
-и не вызывает скрытого fallback.
+[Updates between images](ENGINE-UPDATES.md)
+
+## Compatibility checks
 
 В существующем Linux CI production importer/renderers создают синтетические
 конфиги HY2 Gecko/Salamander, TLS/Reality и транспортов, XHTTP modes, SS2022 с

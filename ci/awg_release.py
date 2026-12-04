@@ -3,12 +3,29 @@ import base64
 import hashlib
 import re
 
-from engine_releases import Incompatible, IntegrityError, stable, version
+from engine_releases import Incompatible, IntegrityError, MAX_CANDIDATES, version
 
 MODULE_REPO = 'amnezia-vpn/amneziawg-linux-kernel-module'
 TOOLS_REPO = 'amnezia-vpn/amneziawg-tools'
 REQUIRED = ['WGDEVICE_A_'+x for x in ('PRIVATE_KEY','LISTEN_PORT','FWMARK','PEERS','JC','JMIN','JMAX','S1','S2','S3','S4','H1','H2','H3','H4','I1','I2','I3','I4','I5','HEADER_PROTECTION_KEY','CONTENT_PADDING_ADDITION','RANDOM_TRAILERS','DISABLE_COOKIES')]
 FIELDS = ['HeaderProtectionKey','ContentPaddingAddition','RandomTrailers','DisableCookies']
+
+
+def awg_version(tag):
+    """Return a numeric sort key for a stable AWG tag and optional revision."""
+    if not isinstance(tag, str) or len(tag) > 64:
+        raise Incompatible('stable numeric AWG tag required')
+    base, separator, revision = tag.partition('-')
+    if separator and not re.fullmatch(r'[0-9]+', revision):
+        raise Incompatible('stable numeric AWG revision required')
+    return version(base), int(revision) if separator else -1
+
+
+def awg_package_version(upstream_version):
+    """Encode a numeric upstream revision as an APK version component."""
+    _, revision = awg_version(upstream_version)
+    base = upstream_version.removeprefix('v').partition('-')[0]
+    return f'{base}.{revision}' if revision >= 0 else base
 
 
 def enum_values(header):
@@ -34,7 +51,7 @@ def enum_values(header):
 
 def source(api, repository, tag, cache):
     try:
-        version(tag)
+        awg_version(tag)
     except Incompatible as error:
         raise IntegrityError('unsafe AWG source tag') from error
     if repository not in (MODULE_REPO, TOOLS_REPO):
@@ -77,24 +94,32 @@ def source(api, repository, tag, cache):
     return result
 
 
-def resolve_pair(api, module_reference, tools_releases):
+def resolve_pair(api, tools_releases):
     # This repository has no GitHub Releases; numeric official tags are its
     # published stable source boundary. API failures never switch policy.
     tags=api.json(MODULE_REPO+'/tags?per_page=30')
     if not isinstance(tags,list):
         raise IntegrityError('official AWG module stable tags unavailable')
-    releases=stable([{'tag_name':x.get('name'),'draft':False,'prerelease':False} for x in tags])
-    if not releases:
+    candidates = []
+    for entry in tags:
+        if not isinstance(entry, dict):
+            raise IntegrityError('official AWG module tag entry invalid')
+        tag = entry.get('name')
+        try:
+            key = awg_version(tag)
+        except Incompatible:
+            continue
+        candidates.append((key, tag))
+    if not candidates:
         raise IntegrityError('official AWG module stable tags missing')
-    if module_reference not in [x['tag_name'] for x in releases]:
-        releases.append({'tag_name':module_reference,'draft':False,'prerelease':False})
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
     cache={}
     rejected=[]
-    for module in releases:
+    for _, module_tag in candidates[:MAX_CANDIDATES]:
         try:
-            selected_module=source(api,MODULE_REPO,module['tag_name'],cache)
+            selected_module=source(api,MODULE_REPO,module_tag,cache)
         except Incompatible as error:
-            rejected.append({'module':module['tag_name'],'reason':str(error)})
+            rejected.append({'module':module_tag,'reason':str(error)})
             continue
         for tools in tools_releases:
             try:
@@ -102,7 +127,7 @@ def resolve_pair(api, module_reference, tools_releases):
                 if selected_module['uapi']!=selected_tools['uapi']:
                     raise Incompatible('selected AWG module/tools required UAPI indices disagree')
             except Incompatible as error:
-                rejected.append({'module':module['tag_name'],'tools':tools['tag_name'],'reason':str(error)})
+                rejected.append({'module':module_tag,'tools':tools['tag_name'],'reason':str(error)})
                 continue
             return selected_module,selected_tools,rejected
     raise Incompatible('no verified AWG 3.1 source/UAPI pair: '+str(rejected))

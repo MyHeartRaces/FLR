@@ -2,12 +2,14 @@ import importlib.util
 import io
 import struct
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
 
 MODULE = Path(__file__).resolve().parents[1] / "ci" / "buildlib.py"
 if MODULE.exists():
+    sys.path.insert(0, str(MODULE.parent))
     spec = importlib.util.spec_from_file_location("buildlib", MODULE)
     lib = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lib)
@@ -40,6 +42,13 @@ class ArtifactChecks(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "image.bin"
+
+    def test_numeric_awg_revision_is_verified_under_its_apk_version(self):
+        lock = {**LOCK, "awg": {**LOCK["awg"], "module_version": "3.1.20261113-02"}}
+        manifest = MANIFEST.replace("6.12.94.3.1.20260906-r1", "6.12.94.3.1.20261113.2-r1")
+        self.assertEqual(lib.check_manifest(manifest, lock)["kmod-amneziawg"], "6.12.94.3.1.20261113.2-r1")
+        with self.assertRaisesRegex(ValueError, "kmod-amneziawg version mismatch"):
+            lib.check_manifest(manifest.replace("20261113.2", "20261113"), lock)
 
     def sing_box_fixture(self, tags='with_quic,with_wireguard,with_utls', cgo='0', deps=''):
         def encoded(value):

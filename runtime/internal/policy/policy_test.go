@@ -1,11 +1,64 @@
 package policy
 
 import (
+	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestIPv4LookupPreservesOverlapsBoundariesAndGaps(t *testing.T) {
+	dir := fixture(t, `{"version":3,"rules":[]}`)
+	if err := os.WriteFile(filepath.Join(dir, "rulesets", "local-ips.json"), []byte(`{"version":3,"rules":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"version":3,"rules":[{"ip_cidr":["203.0.113.128/25","198.51.100.128/25","255.255.255.254/31","198.51.100.0/25","198.51.100.17/32","2001:db8::/32"]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "rulesets", "roscom-direct-ips.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for addr, want := range map[string]Class{
+		"198.51.100.0": Direct, "198.51.100.127": Direct, "198.51.100.128": Direct, "198.51.100.255": Direct,
+		"203.0.113.127": General, "::ffff:203.0.113.128": Direct,
+		"255.255.255.253": General, "255.255.255.255": Direct, "2001:db8::1": Direct,
+	} {
+		if got := p.ClassifyIP(netip.MustParseAddr(addr)); got != want {
+			t.Errorf("%s = %s, want %s", addr, got, want)
+		}
+	}
+}
+
+func BenchmarkBroadDirectIPv4Miss(b *testing.B) {
+	var ipCIDRs []string
+	for i := uint32(0); i < 36000; i++ {
+		ipCIDRs = append(ipCIDRs, netip.PrefixFrom(addr4(0xc6120000+i*2), 32).String())
+	}
+	raw, err := json.Marshal(map[string]any{"version": 3, "rules": []map[string]any{{"ip_cidr": ipCIDRs}}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	dir := fixture(b, `{"version":3,"rules":[]}`)
+	if err := os.WriteFile(filepath.Join(dir, "rulesets", "local-ips.json"), []byte(`{"version":3,"rules":[]}`), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rulesets", "roscom-direct-ips.json"), raw, 0600); err != nil {
+		b.Fatal(err)
+	}
+	p, err := Load(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ip := netip.MustParseAddr("198.19.255.255")
+	for b.Loop() {
+		if got := p.ClassifyIP(ip); got != General {
+			b.Fatalf("test address was classified as %s", got)
+		}
+	}
+}
 
 // These cases catch priority inversion, suffix-boundary mistakes, and WAN fallback.
 func TestHomePolicy(t *testing.T) {
@@ -38,7 +91,7 @@ func TestHomePolicy(t *testing.T) {
 	}
 }
 
-func fixture(t *testing.T, content string) string {
+func fixture(t testing.TB, content string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for _, f := range []string{"policy.json", "rulesets/local-domains.json", "rulesets/local-ips.json", "rulesets/vpn-required.json", "rulesets/direct-essential.json", "rulesets/game-platforms.json", "rulesets/vpn-services.json", "rulesets/roscom-direct-domains.json", "rulesets/roscom-direct-ips.json"} {

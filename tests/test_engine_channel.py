@@ -8,6 +8,9 @@ import sys
 import tempfile
 import unittest
 
+from test_latest_sing_box import official_pin
+from test_sing_box_source_build import PIN, receipt
+
 PROJECT = Path(__file__).resolve().parents[1]
 SCRIPT = PROJECT / 'ci/engine_channel.py'
 spec = importlib.util.spec_from_file_location('engine_channel', SCRIPT)
@@ -206,10 +209,17 @@ class BuildCommand(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         digest = hashlib.sha256(BINARY).hexdigest()
-        (self.root / 'lock.json').write_text(json.dumps({'sing_box': {'version': VERSION, 'package_version': '1.14.4.1', 'capabilities': CAPS}}))
-        self.receipt = {'custom_version': VERSION, 'capabilities': CAPS, 'targets': {'linux/arm64': {'sha256': digest, 'size': len(BINARY)}}}
+        pin = official_pin('1.14.4')
+        (self.root / 'lock.json').write_text(json.dumps({'sing_box': PIN}))
+        (self.root / 'selection.json').write_text(json.dumps({'format': 'flr-sing-box-selection-v1',
+                                                             'source_commit': COMMIT, 'source_pin': pin}))
+        self.receipt = receipt(pin)
+        self.receipt['targets']['linux/arm64'].update(sha256=digest, size=len(BINARY))
         self.native = {'source_commit': COMMIT, 'contract_sha256': CONTRACT, 'version': VERSION, 'package_version': '1.14.4.1',
-                       'capabilities': CAPS, 'engine': {'compatibility': {'arm64_binary_sha256': digest}}}
+                       'capabilities': CAPS, 'engine': {'source_pin': pin,
+                                                       'compatibility': {'arm64_binary_sha256': digest}}}
+        self.native['engine'].update(source_build=copy.deepcopy(self.receipt),
+                                     receipt_sha256=hashlib.sha256(json.dumps(self.receipt).encode()).hexdigest())
         (self.root / 'sing-box').write_bytes(BINARY)
         self.write()
 
@@ -260,6 +270,13 @@ class BuildCommand(unittest.TestCase):
     def test_build_refuses_a_tampered_binary_even_if_size_matches(self):
         (self.root / 'sing-box').write_bytes(b'X' * len(BINARY))
         self.assertNotEqual(self.run_build().returncode, 0)
+
+    def test_build_refuses_receipt_changed_after_native_validation(self):
+        self.receipt['targets']['linux/amd64']['sha256'] = 'e' * 64
+        self.write()
+        result = self.run_build()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('receipt differs from the native validation report', result.stderr)
 
 
 class WorkflowGuards(unittest.TestCase):

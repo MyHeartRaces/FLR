@@ -168,12 +168,45 @@ return baseclass.extend({
  },
  // Routing policy API (docs/ROUTER-API.md): arguments travel in "routing".
  routing:function(operation,args,write) {var request={operation:operation};if(args)request.routing=args;return write?this.write(request):this.read(request);},
+ routingPolicy:async function(profile) {
+  var policy=await this.routing('routing-policy',profile?{profile:profile}:null);
+  if(!policy || !Array.isArray(policy.rulesets) || ((profile || policy.profile!==undefined) && policy.profile!==(profile || 'split')))
+   throw new Error(_('FLR returned no valid reply. Check the service and retry.'));
+  return policy;
+ },
+ initialRoutingPolicy:async function(preferred) {
+  var policy=await this.routingPolicy();
+  if(policy.profile==='split' && (preferred==='tunnel' || (preferred!=='split' && policy.mode==='tunnel')))
+   return this.routingPolicy('tunnel');
+  return policy;
+ },
+ routingProfileLabel:function(profile) {return profile==='tunnel'?_('Tunnel'):_('Full proxy');},
+ routingProfileControl:function(profile,body,load) {
+  if(!profile)return null;
+  var self=this;
+  var options=['split','tunnel'].map(function(value){return E('option',{value:value,selected:value===profile?true:null},[self.routingProfileLabel(value)]);});
+  var select=E('select',{'data-field':'routing_profile',change:async function(){
+   var target=select.value;
+   if(target===profile)return;
+   select.disabled=true;body.hidden=true;
+   try {await load(target);profile=target;}
+   catch(e){select.value=profile;self.error(e);}
+   finally {body.hidden=false;select.disabled=false;}
+  }},options);
+  return E('section',{class:'flr-card'},[this.field(_('Routing profile'),select)]);
+ },
+ routingProfileStatus:function(policy) {
+  if(typeof policy.profile_active!=='boolean')return null;
+  var status=_('This profile takes effect when its routing mode is active.');
+  if(policy.profile_active)status=policy.live && policy.live.vpn?_('This profile is active.'):_('This profile is selected.');
+  return E('p',{class:'flr-muted'},status);
+ },
  sha256:sha256hex,
  bytesToBase64:bytesToBase64,
  base64ToBytes:base64ToBytes,
  // One effective-configuration export, fetched in chunks and checked whole.
- exportRouting:async function(progress) {
-  var page=await this.routing('routing-export',null,true),size=page && page.size,sum=page && page.sha256,parts=[],received=0;
+ exportRouting:async function(progress,profile) {
+  var page=await this.routing('routing-export',profile?{profile:profile}:null,true),size=page && page.size,sum=page && page.sha256,parts=[],received=0;
   if(!Number.isSafeInteger(size) || size<1 || size>maxRoutingBundle || !/^[0-9a-f]{64}$/.test(sum || ''))throw new Error(_('FLR returned no valid reply. Check the service and retry.'));
   for(var n=0;n<=maxRoutingBundle/1024;n++) {
    if(page.offset!==received || page.size!==size || page.sha256!==sum)throw new Error(_('The routing configuration changed during the export; start it again.'));
@@ -181,7 +214,7 @@ return baseclass.extend({
    parts.push(bytes);received+=bytes.length;if(progress)progress(received,size);
    if(!page.more)break;
    if(page.next!==received || !bytes.length)throw new Error(_('The routing configuration changed during the export; start it again.'));
-   page=await this.routing('routing-export',{offset:received,sha256:sum},true);
+   page=await this.routing('routing-export',{profile:profile,offset:received,sha256:sum},true);
   }
   if(received!==size)throw new Error(_('The routing configuration changed during the export; start it again.'));
   var all=new Uint8Array(size),at=0;parts.forEach(function(p){all.set(p,at);at+=p.length;});
@@ -191,9 +224,9 @@ return baseclass.extend({
  // Chunked upload: begin with size and SHA-256, ordered chunks, then
  // finish(staging_id) (commit, or the RoscomVPN import); a failure drops the
  // staged upload.
- stageRouting:async function(bytes,progress,finish) {
+ stageRouting:async function(bytes,progress,finish,profile) {
   if(!bytes || !bytes.length || bytes.length>maxRoutingBundle)throw new Error(_('The file is empty or larger than 16 MiB.'));
-  var begin=await this.routing('routing-import-begin',{size:bytes.length,sha256:sha256hex(bytes)},true),id=begin && begin.staging_id,chunk=begin && begin.chunk_bytes;
+  var begin=await this.routing('routing-import-begin',{profile:profile,size:bytes.length,sha256:sha256hex(bytes)},true),id=begin && begin.staging_id,chunk=begin && begin.chunk_bytes;
   if(!/^[0-9a-f]{16}$/.test(id || '') || !Number.isSafeInteger(chunk) || chunk<1)throw new Error(_('FLR returned no valid reply. Check the service and retry.'));
   try {
    for(var offset=0;offset<bytes.length;offset+=chunk) {
@@ -206,9 +239,9 @@ return baseclass.extend({
    throw e;
   }
  },
- importRouting:async function(bytes,progress) {
+ importRouting:async function(bytes,progress,profile) {
   var self=this;
-  return this.stageRouting(bytes,progress,function(id){return self.routing('routing-import-commit',{staging_id:id},true);});
+  return this.stageRouting(bytes,progress,function(id){return self.routing('routing-import-commit',{staging_id:id},true);},profile);
  },
  // RoscomVPN import (url or staging_id, dry_run, accepted). With the
  // controller running it is a job: poll its status until it finishes.
@@ -227,6 +260,7 @@ return baseclass.extend({
  // What a routing change did to the running router, as one line of text.
  applyText:function(apply) {
   if(!apply || typeof apply!=='object')return '';
+  if(apply.inactive)return _('Saved in the %s profile. Changes take effect when that mode is active.').format(this.routingProfileLabel(apply.profile));
   if(apply.applied)return _('Applied to new connections; existing connections keep their route.');
   return _('Saved, not applied yet: %s').format(String(apply.pending || ''));
  },

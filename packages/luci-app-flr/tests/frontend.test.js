@@ -486,28 +486,32 @@ test('English is the source language: views render without a catalog and without
 function routingFixture() {
  const rulesets=['local-domains','local-ips','vpn-required','direct-essential','game-platforms','vpn-services','roscom-direct-domains','roscom-direct-ips'].map((name,i)=>({name,class:name.startsWith('local')?'local':name.includes('direct')?'direct':name==='game-platforms'?'games':'general',counts:name==='vpn-services'?{domain:2500}:{domain_suffix:i},total:name==='vpn-services'?2500:i,bytes:10,active:!name.startsWith('roscom'),meta:null,error:''}));
  return {
-  policy:{mode:'full_domestic',source:'overlay',overlay_present:true,overlay_error:'',backup_present:true,policy:{status:'synthetic <b>x</b>',version:3,note:'note <img src=x>'},rulesets,custom_rules:{summary:{total:2,enabled:1,vpn:1,direct:0},revision:'rev1',error:''},live:{controller:true,vpn:true,applied_mode:'full_domestic',last_apply:'2026-11-19T00:00:00Z',last_apply_source:'overlay'},limits:{}},
-  rules:{revision:'rev1',total:2,matched:2,offset:0,error:'',rules:[{id:'r1',type:'domain',value:'example.com',mode:'vpn',comment:'note <img src=x>',enabled:true},{id:'r2',type:'cidr',value:'192.168.0.0/16',mode:'direct',comment:'',enabled:false,local:true}]},
+  policy:{profile:'split',profile_active:true,mode:'full_domestic',source:'overlay',overlay_present:true,overlay_error:'',backup_present:true,policy:{status:'synthetic <b>x</b>',version:3,note:'note <img src=x>'},rulesets,custom_rules:{summary:{total:2,enabled:1,vpn:1,direct:0},revision:'rev1',error:''},live:{controller:true,vpn:true,applied_mode:'full_domestic',last_apply:'2026-11-19T00:00:00Z',last_apply_source:'overlay'},limits:{}},
+  rules:{profile:'split',revision:'rev1',total:2,matched:2,offset:0,error:'',rules:[{id:'r1',type:'domain',value:'example.com',mode:'vpn',comment:'note <img src=x>',enabled:true},{id:'r2',type:'cidr',value:'192.168.0.0/16',mode:'direct',comment:'',enabled:false,local:true}]},
+  tunnelRules:{profile:'tunnel',revision:'rev-tunnel',total:1,matched:1,offset:0,error:'',rules:[{id:'t1',type:'domain',value:'tunnel.example.com',mode:'direct',comment:'',enabled:true}]},
  };
 }
-async function routingHarness(page,canWrite=true,respond) {
+async function routingHarness(page,canWrite=true,respond,search='') {
  const fixture=routingFixture(),transport={calls:[],declarations:[]},b=browser(),pollers=[];
- const entries=Array.from({length:2500},(_,i)=>({kind:'domain',value:'host'+i+'.example.org'}));
+ b.window.location.search=search;
+ const entries=Array.from({length:2500},(_,i)=>({kind:'domain',value:'host'+i+'.example.org'})),tunnelEntries=[{kind:'domain',value:'tunnel.example.org'}];
  const reply=(request,method)=>{
   const r=request.routing||{};
   if(respond){const custom=respond(request,method);if(custom!==undefined)return custom;}
   switch(request.operation) {
-   case 'routing-policy':return {ok:true,data:fixture.policy};
-   case 'routing-rules':return {ok:true,data:fixture.rules};
-   case 'routing-entries':{const q=(r.query||'').toLowerCase(),m=entries.filter(e=>e.value.includes(q));return {ok:true,data:{ruleset:r.ruleset,source:'overlay',total:entries.length,matched:m.length,offset:r.offset,entries:m.slice(r.offset,r.offset+r.limit)}};}
+   case 'routing-policy':return {ok:true,data:r.profile==='tunnel'?{...fixture.policy,profile:'tunnel',profile_active:false,source:'image',backup_present:false,rulesets:fixture.policy.rulesets.map(rs=>rs.name==='vpn-services'?{...rs,counts:{domain:1},total:1}:rs)}:fixture.policy};
+   case 'routing-rules':return {ok:true,data:r.profile==='tunnel'?fixture.tunnelRules:fixture.rules};
+   case 'routing-entries':{const list=r.profile==='tunnel'?tunnelEntries:entries,q=(r.query||'').toLowerCase(),m=list.filter(e=>e.value.includes(q));return {ok:true,data:{ruleset:r.ruleset,source:'overlay',total:list.length,matched:m.length,offset:r.offset,entries:m.slice(r.offset,r.offset+r.limit)}};}
    default:return {ok:true,data:{apply:{applied:true,source:'overlay',mode:'split'},revision:'rev2'}};
   }
  };
  const flr=api(reply,canWrite,transport,{document:b.document,Blob:b.Blob,URL:b.URL,setTimeout:f=>setImmediate(f)});
- const scope={view:{extend:x=>x},E:luciElement,flr,poll:{add:callback=>pollers.push(callback)},L:{hasViewPermission:()=>canWrite,url:(...p)=>'/cgi-bin/luci/'+p.join('/')},window:b.window,document:b.document};
+ const scope={view:{extend:x=>x},E:luciElement,flr,poll:{add:callback=>pollers.push(callback)},L:{hasViewPermission:()=>canWrite,url:(...p)=>'/cgi-bin/luci/'+p.join('/')},window:b.window,document:b.document,URLSearchParams};
  const mod=run(fs.readFileSync(path.join(root,'htdocs/luci-static/resources/view/flr/routing',page+'.js'),'utf8'),scope,page);
  const tree=mod.render(await mod.load());
  return {tree,fixture,transport,flr,pollers,browser:b.record,nodes:()=>allNodes(tree),text:()=>JSON.stringify(tree),
+  field(name){return this.nodes().find(n=>n.attrs['data-field']===name);},
+  async selectProfile(profile){const select=this.field('routing_profile');assert.ok(select,'missing routing profile selector');select.value=profile;return select.attrs.change({currentTarget:select});},
   find(label){return allNodes(tree).find(n=>n.tag==='button'&&(n.children===label || n.attrs['aria-label']===label));},
   async click(label){const button=this.find(label);assert.ok(button,'missing button '+label);return button.attrs.click({currentTarget:button});},
   requests(){return transport.calls.map(c=>({method:c.method,...JSON.parse(c.request)}));}};
@@ -522,17 +526,48 @@ test('routing menu adds Overview, Custom rules and Import & export tabs',()=>{
 test('routing overview shows the policy and pages ruleset entries without dumping them',async()=>{
  const h=await routingHarness('overview');
  assert.deepEqual(h.requests()[0],{method:'read',operation:'routing-policy'});
- const text=h.text();assert.match(text,/Установлена частная политика/);assert.match(text,/всего 2500 · доменных 2500 · адресных 0/);assert.match(text,/выключен в этом режиме/);assert.match(text,/Резервная копия|резервная копия/);
+ const text=h.text();assert.match(text,/Установлена частная политика/);assert.match(text,/всего 2500 · доменных 2500 · адресных 0/);assert.match(text,/исключён/);assert.match(text,/Резервная копия|резервная копия/);
  assert.equal(h.nodes().some(n=>n.parsedFrom),false,'policy text parsed as HTML');
  await h.click('Просмотреть vpn-services');
- assert.deepEqual(h.requests().at(-1),{method:'read',operation:'routing-entries',routing:{ruleset:'vpn-services',query:'',offset:0,limit:100}});
+ assert.deepEqual(h.requests().at(-1),{method:'read',operation:'routing-entries',routing:{profile:'split',ruleset:'vpn-services',query:'',offset:0,limit:100}});
  const rows=()=>h.nodes().filter(n=>n.tag==='tr'&&n.children.length===2&&n.children[1].attrs&&/flr-value/.test(n.children[1].attrs.class||''));
  assert.equal(rows().length,100,'one page of entries only');assert.match(h.text(),/1–100 из 2500 найденных \(всего 2500\)/);
  await h.click('Следующая страница');assert.equal(h.requests().at(-1).routing.offset,100);assert.match(h.text(),/101–200 из 2500/);
  h.nodes().find(n=>n.attrs&&n.attrs['data-field']==='entry-query').value='host12';await h.click('Найти');
- assert.deepEqual(h.requests().at(-1).routing,{ruleset:'vpn-services',query:'host12',offset:0,limit:100});assert.match(h.text(),/1–100 из 111 найденных/);
+ assert.deepEqual(h.requests().at(-1).routing,{profile:'split',ruleset:'vpn-services',query:'host12',offset:0,limit:100});assert.match(h.text(),/1–100 из 111 найденных/);
  assert.ok(h.requests().every(r=>r.method==='read'),'browsing writes nothing');
  const ro=await routingHarness('overview',false);assert.equal(ro.find('Просмотреть vpn-services').disabled,false,'reading needs no write permission');
+});
+test('overview switches counts and entry browsing without changing the routing mode',async()=>{
+ let finishPage;
+ const h=await routingHarness('overview',true,r=>{
+  if(r.operation==='routing-entries' && r.routing.profile==='split')return new Promise(resolve=>{finishPage=resolve;});
+ });
+ assert.deepEqual(Array.from(h.field('routing_profile').children,o=>o.attrs.value),['split','tunnel']);
+ const oldPage=h.click('Просмотреть vpn-services');
+ await h.selectProfile('tunnel');
+ await h.click('Просмотреть vpn-services');
+ assert.equal(h.requests().at(-1).routing.profile,'tunnel');
+ finishPage({ok:true,data:{ruleset:'vpn-services',offset:0,matched:1,total:1,entries:[{kind:'domain',value:'stale.example.org'}]}});
+ await oldPage;
+ assert.match(h.text(),/tunnel\.example\.org/);
+ assert.match(h.text(),/всего 1 · доменных 1 · адресных 0/);
+ assert.doesNotMatch(h.text(),/stale\.example\.org|всего 2500 · доменных 2500/);
+ assert.equal(h.field('routing_mode').value,'full_domestic');
+ assert.ok(h.requests().every(r=>r.method==='read'));
+ const link=h.nodes().find(n=>n.attrs.href?.includes('/routing/rules'));
+ const rules=await routingHarness('rules',true,undefined,new URL(link.attrs.href,'http://example.org').search);
+ assert.equal(rules.field('routing_profile').value,'tunnel');
+ assert.equal(rules.requests().at(-1).routing.profile,'tunnel');
+});
+test('overview keeps the previous profile after a malformed profile reply',async()=>{
+ const h=await routingHarness('overview',true,r=>{
+  if(r.operation==='routing-policy' && r.routing?.profile==='tunnel')return {ok:true,data:{...routingFixture().policy,profile:'tunnel',rulesets:null}};
+ });
+ await h.selectProfile('tunnel');
+ assert.equal(h.field('routing_profile').value,'split');
+ await h.click('Просмотреть vpn-services');
+ assert.equal(h.requests().at(-1).routing.profile,'split');
 });
 test('routing mode offers exactly Full proxy, Tunnel and Direct',async()=>{
  const h=await routingHarness('overview'),select=h.nodes().find(n=>n.tag==='select'&&n.attrs['data-field']==='routing_mode');
@@ -569,7 +604,7 @@ test('routing overview distinguishes selected Direct from applied Full proxy',as
  select.value='split';select.attrs.change();
  assert.match(description.children.join(''),/через VPN/);
  select.value='tunnel';select.attrs.change();
- assert.match(description.children.join(''),/Собственные правила прямой маршрутизации отключены/);
+ assert.match(description.children.join(''),/прямое правило/);
 });
 test('routing mode save tracks the applied mode and refreshes the ruleset activity',async()=>{
  const p=routingFixture().policy;
@@ -581,28 +616,39 @@ test('routing mode save tracks the applied mode and refreshes the ruleset activi
    return {ok:true,data:{routing_mode:p.mode}};
   }
  });
- const directEssential=h.nodes().find(n=>n.attrs['data-ruleset']==='direct-essential');
- assert.match(JSON.stringify(directEssential),/используется/);
+ const directEssential=()=>h.nodes().find(n=>n.attrs['data-ruleset']==='direct-essential');
+ assert.match(JSON.stringify(directEssential()),/включён/);
  h.nodes().find(n=>n.attrs['data-field']==='routing_mode').value='direct';
  await h.click('Сохранить режим маршрутизации');
  assert.match(h.text(),/Ожидает применения: Напрямую/);
- assert.match(JSON.stringify(directEssential),/используется/);
+ assert.match(JSON.stringify(directEssential()),/включён/);
  p.live={...p.live,vpn:false,applied_mode:'direct',pending:false};
  p.rulesets.find(rs=>rs.name==='direct-essential').active=false;
  assert.equal(h.pollers.length,1,'the status does not get refreshed while the mode is pending');
  await h.pollers[0]();
  assert.match(h.text(),/Активный режим маршрутизации: Напрямую/);
- assert.match(JSON.stringify(directEssential),/выключен в этом режиме/);
+ assert.match(JSON.stringify(directEssential()),/исключён/);
  assert.equal(h.nodes().find(n=>n.attrs['data-field']==='routing_mode').children.length,3);
 });
 test('Direct mode displays saved custom rules as inactive and allows editing them',async()=>{
  const p=routingFixture().policy;
- const h=await routingHarness('rules',true,r=>r.operation==='routing-policy'?{ok:true,data:{...p,mode:'direct',live:{...p.live,vpn:false,applied_mode:'direct'}}}:undefined);
+ const h=await routingHarness('rules',true,r=>r.operation==='routing-policy'?{ok:true,data:{...p,profile_active:false,mode:'direct',live:{...p.live,vpn:false,applied_mode:'direct'}}}:r.operation==='routing-rule-add'?{ok:true,data:{apply:{applied:false,inactive:true,profile:'split'}}}:undefined);
  assert.match(h.text(),/Режим «Напрямую» обходит собственные правила/);
  h.nodes().find(n=>n.attrs['data-field']==='new-value').value='example.org';
  await h.click('Добавить правило');
  assert.equal(h.requests().some(r=>r.operation==='routing-rule-add'),true);
- assert.match(h.transport.notes.map(n=>n.text).join(' '),/Правила сохранены/);
+ assert.match(h.transport.notes.map(n=>n.text).join(' '),/Сохранено в профиле «Полный прокси»/);
+});
+test('custom rules edit the inactive Tunnel profile with its own revision',async()=>{
+ const h=await routingHarness('rules',true,r=>r.operation==='routing-rule-update'?{ok:true,data:{apply:{applied:false,inactive:true,profile:'tunnel'}}}:undefined);
+ await h.selectProfile('tunnel');
+ assert.match(h.text(),/tunnel\.example\.com/);
+ assert.equal(h.field('edit-r1-mode'),undefined);
+ assert.deepEqual(Array.from(h.field('edit-t1-mode').children,o=>o.attrs.value),['vpn','direct']);
+ await h.click('Выключить правило tunnel.example.com');
+ assert.deepEqual(h.requests().filter(r=>r.method==='write'),[{method:'write',operation:'routing-rule-update',routing:{profile:'tunnel',id:'t1',revision:'rev-tunnel',rule:{type:'domain',value:'tunnel.example.com',mode:'direct',comment:'',enabled:false}}}]);
+ assert.equal(h.requests().at(-1).routing.profile,'tunnel');
+ assert.match(h.transport.notes.map(n=>n.text).join(' '),/Сохранено в профиле «Туннель»/);
 });
 test('routing overview follows a pending same-mode policy reload',async()=>{
  const p=routingFixture().policy;
@@ -618,27 +664,28 @@ test('routing overview follows a pending same-mode policy reload',async()=>{
 });
 test('custom rules: add, toggle, edit and delete carry the revision; conflicts reload the list',async()=>{
  const h=await routingHarness('rules');
- assert.deepEqual(h.requests().slice(0,2).map(r=>r.operation),['routing-rules','routing-policy']);
+ assert.deepEqual(h.requests().slice(0,2).map(r=>r.operation),['routing-policy','routing-rules']);
  assert.match(h.text(),/Это правило перекрывается локальными назначениями/);assert.equal(h.nodes().some(n=>n.parsedFrom),false);
  const field=name=>h.nodes().find(n=>n.attrs&&n.attrs['data-field']===name);
  field('new-value').value=' Example.org ';field('new-mode').value='direct';field('new-comment').value='synthetic';
  await h.click('Добавить правило');
- assert.deepEqual(h.requests().at(-2),{method:'write',operation:'routing-rule-add',routing:{rule:{type:'',value:'Example.org',mode:'direct',comment:'synthetic',enabled:true},revision:'rev1'}});
+ assert.deepEqual(h.requests().at(-2),{method:'write',operation:'routing-rule-add',routing:{profile:'split',rule:{type:'',value:'Example.org',mode:'direct',comment:'synthetic',enabled:true},revision:'rev1'}});
  assert.equal(h.requests().at(-1).operation,'routing-rules','list reloaded after the change');
  assert.ok(h.transport.notes.some(n=>/Применено к новым соединениям/.test(n.text)));
  let count=h.requests().length;field('new-value').value='2001:db8::1';await h.click('Добавить правило');assert.equal(h.requests().length,count,'IPv6 reached the router');
  field('new-value').value='';await h.click('Добавить правило');assert.equal(h.requests().length,count);
  await h.click('Выключить правило example.com');
- assert.deepEqual(h.requests().at(-2),{method:'write',operation:'routing-rule-update',routing:{id:'r1',rule:{type:'domain',value:'example.com',mode:'vpn',comment:'note <img src=x>',enabled:false},revision:'rev1'}});
+ assert.deepEqual(h.requests().at(-2),{method:'write',operation:'routing-rule-update',routing:{profile:'split',id:'r1',rule:{type:'domain',value:'example.com',mode:'vpn',comment:'note <img src=x>',enabled:false},revision:'rev1'}});
  field('edit-r1-value').value='example.net';field('edit-r1-mode').value='direct';await h.click('Сохранить правило example.com');
- assert.deepEqual(h.requests().at(-2).routing,{id:'r1',rule:{type:'domain',value:'example.net',mode:'direct',comment:'note <img src=x>',enabled:true},revision:'rev1'});
+ assert.deepEqual(h.requests().at(-2).routing,{profile:'split',id:'r1',rule:{type:'domain',value:'example.net',mode:'direct',comment:'note <img src=x>',enabled:true},revision:'rev1'});
  h.browser.confirmReply=false;count=h.requests().length;await h.click('Удалить правило example.com');assert.equal(h.requests().length,count,'delete without confirmation');
- h.browser.confirmReply=true;await h.click('Удалить правило example.com');assert.deepEqual(h.requests().at(-2),{method:'write',operation:'routing-rule-delete',routing:{id:'r1',revision:'rev1'}});
+ h.browser.confirmReply=true;await h.click('Удалить правило example.com');assert.deepEqual(h.requests().at(-2),{method:'write',operation:'routing-rule-delete',routing:{profile:'split',id:'r1',revision:'rev1'}});
  const c=await routingHarness('rules',true,(r)=>r.operation==='routing-rule-add'?{ok:false,data:null,error:'routing rules changed; refresh before repeating the action'}:undefined);
  c.nodes().find(n=>n.attrs&&n.attrs['data-field']==='new-value').value='example.org';await c.click('Добавить правило');
  assert.equal(c.requests().at(-1).operation,'routing-rules','conflict must reload the rules');
  const ro=await routingHarness('rules',false);
- for(const n of ro.nodes().filter(n=>['input','select','button'].includes(n.tag)&&!['rule-query'].includes(n.attrs['data-field'])&&!['Найти','Предыдущая страница','Следующая страница'].includes(n.children)))assert.equal(n.disabled,true,'writable under read ACL: '+(n.attrs['aria-label']||n.attrs['data-field']||n.children));
+ for(const n of ro.nodes().filter(n=>['input','select','button'].includes(n.tag)&&!['rule-query','routing_profile'].includes(n.attrs['data-field'])&&!['Найти','Предыдущая страница','Следующая страница'].includes(n.children)))assert.equal(n.disabled,true,'writable under read ACL: '+(n.attrs['aria-label']||n.attrs['data-field']||n.children));
+ assert.equal(ro.field('routing_profile').disabled,false);
 });
 test('SHA-256 helper matches node crypto',()=>{
  const a=api({ok:true,data:{}});
@@ -650,9 +697,10 @@ test('routing export downloads checked chunks; a change in between is refused',a
  const data=Buffer.from(JSON.stringify({format:'flr-routing-bundle',pad:'x'.repeat(80000)})),sum=crypto.createHash('sha256').update(data).digest('hex'),chunk=32768;
  let changed=false;
  const h=await routingHarness('transfer',true,r=>{if(r.operation!=='routing-export')return undefined;const o=(r.routing&&r.routing.offset)||0,end=Math.min(o+chunk,data.length);if(o&&r.routing.sha256!==sum)return {ok:false,data:null,error:'bad'};return {ok:true,data:{format:'flr-routing-bundle',source:'overlay',size:data.length,sha256:changed&&o?'0'.repeat(64):sum,offset:o,next:end,more:end<data.length,data:data.subarray(o,end).toString('base64'),filename:'flr-routing.json'}};});
+ await h.selectProfile('tunnel');
  await h.click('Скачать конфигурацию маршрутизации');
  const exports=h.requests().filter(r=>r.operation==='routing-export');
- assert.deepEqual(exports.map(r=>[r.method,(r.routing||{}).offset||0]),[['write',0],['write',32768],['write',65536]]);assert.equal(exports[1].routing.sha256,sum);
+ assert.deepEqual(exports.map(r=>[r.method,r.routing.profile,r.routing.offset||0]),[['write','tunnel',0],['write','tunnel',32768],['write','tunnel',65536]]);assert.equal(exports[1].routing.sha256,sum);
  assert.equal(h.browser.downloads.at(-1).name,'flr-routing.json');assert.equal(h.browser.blob.type,'application/json');
  assert.ok(Buffer.from(h.browser.blobParts[0]).equals(data),'downloaded bytes differ');
  changed=true;const downloads=h.browser.downloads.length;await h.click('Скачать конфигурацию маршрутизации');
@@ -673,7 +721,7 @@ test('routing import sends size, SHA-256 and ordered chunks within the request l
  h.browser.confirmReply=false;await h.click('Импортировать файл');assert.equal(h.requests().filter(r=>r.method==='write').length,0,'import without confirmation');
  h.browser.confirmReply=true;await h.click('Импортировать файл');
  const writes=h.requests().filter(r=>r.method==='write');
- assert.deepEqual(writes[0],{method:'write',operation:'routing-import-begin',routing:{size:data.length,sha256:sum}});
+ assert.deepEqual(writes[0],{method:'write',operation:'routing-import-begin',routing:{profile:'split',size:data.length,sha256:sum}});
  const chunks=writes.filter(r=>r.operation==='routing-import-chunk');assert.deepEqual(chunks.map(r=>r.routing.offset),[0,32768,65536]);
  assert.ok(Buffer.concat(chunks.map(r=>Buffer.from(r.routing.data,'base64'))).equals(data));assert.ok(chunks.every(r=>r.routing.staging_id==='0123456789abcdef'));
  assert.deepEqual(writes.at(-1),{method:'write',operation:'routing-import-commit',routing:{staging_id:'0123456789abcdef'}});
@@ -685,10 +733,12 @@ test('routing import sends size, SHA-256 and ordered chunks within the request l
 });
 test('reset and restore need confirmation and send explicit acceptance',async()=>{
  const h=await routingHarness('transfer');
+ await h.selectProfile('tunnel');
  h.browser.confirmReply=false;await h.click('Сбросить к политике образа');assert.equal(h.requests().filter(r=>r.method==='write').length,0);
- h.browser.confirmReply=true;await h.click('Сбросить к политике образа');assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-reset',routing:{accepted:true}});
- await h.click('Восстановить резервную копию');assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-restore-backup',routing:{accepted:true}});
- await h.click('Перечитать и применить');assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-apply'});
+ h.browser.confirmReply=true;await h.click('Сбросить к политике образа');assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-reset',routing:{profile:'tunnel',accepted:true}});
+ await h.click('Восстановить резервную копию');assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-restore-backup',routing:{profile:'tunnel',accepted:true}});
+ assert.ok(h.browser.confirms.every(question=>question.includes('Туннель')));
+ await h.click('Перечитать и применить');assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-apply',routing:{profile:'tunnel'}});
 });
 test('rpcd ACL needs no change: routing reads use the read method, routing writes the write method',async()=>{
  const h=await routingHarness('overview');assert.ok(h.requests().every(r=>r.method==='read'));
@@ -701,13 +751,13 @@ const WHITELIST='https://raw.githubusercontent.com/hydraponique/roscomvpn-routin
 function roscomResult(installed){return {dry_run:!installed,installed,download_path:'vpn-awg',source:WHITELIST,backup_present:installed,apply:installed?{applied:true,source:'overlay',mode:'split'}:undefined,
  report:{name:'Synthetic <img src=x>',rulesets:{'roscom-direct-ips':{total:3,imported:3,counts:{ip_cidr:3}},'local-ips':{total:5,imported:1,counts:{ip_cidr:5}}},categories:[{list:'DirectIp',name:'geoip:direct',entries:3}],
   skipped:[{field:'DirectIp',code:'ipv6',reason:'IPv6: FLR routes IPv4 only',count:2,examples:['2001:db8::/32']},{field:'DirectSites',code:'category_unreadable',args:['truncated <b>data</b>'],reason:'unreadable category: truncated <b>data</b>',count:1},{field:'ProxySites',code:'future_code',reason:'future English reason <img src=x>',count:1}],
-  not_applied:[{field:'BlockSites',code:'block_not_applied',reason:'FLR does not block destinations',count:3},{field:'GlobalProxy',code:'global_proxy',reason:'Unmatched traffic follows the configured mode',count:1}],notes:[{code:'note_split_only',text:'DirectSites and DirectIp apply in routing mode split only'},{code:'note_bare_keywords',args:['4'],text:'4 bare entries'}]}};}
+  not_applied:[{field:'BlockSites',code:'block_not_applied',reason:'FLR does not block destinations',count:3},{field:'GlobalProxy',code:'global_proxy',reason:'Unmatched traffic follows the configured mode',count:1}],notes:[{code:'note_split_only',text:'DirectSites and DirectIp become direct rules in the selected routing profile'},{code:'note_bare_keywords',args:['4'],text:'4 bare entries'}]}};}
 test('RoscomVPN preview sends the preset URL as a dry run and shows the report as text',async()=>{
  const h=await routingHarness('transfer',true,r=>r.operation==='routing-roscomvpn-import'?{ok:true,data:{...roscomResult(false),pending:false}}:undefined);
  const url=h.nodes().find(n=>n.attrs&&n.attrs['data-field']==='roscomvpn_url');
  await h.click('Профиль Whitelist');assert.equal(url.value,WHITELIST);
  await h.click('Предпросмотр');
- assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-roscomvpn-import',routing:{dry_run:true,url:WHITELIST}});
+ assert.deepEqual(h.requests().at(-1),{method:'write',operation:'routing-roscomvpn-import',routing:{profile:'split',dry_run:true,url:WHITELIST}});
  assert.equal(h.browser.confirms.length,0,'a preview changes nothing and needs no confirmation');
  const text=h.text();
  assert.match(text,/Только предпросмотр: ничего не изменено/);assert.match(text,/через VPN \(AWG\)/);assert.match(text,/roscom-direct-ips/);
@@ -715,8 +765,8 @@ test('RoscomVPN preview sends the preset URL as a dry run and shows the report a
  assert.match(text,/GlobalProxy: записей 1 — FLR сохраняет выбранный режим маршрутизации/);
  // Codes are translated with their arguments; an unknown code falls back to the router's English text.
  assert.match(text,/категория не читается: truncated <b>data<\/b>/);assert.match(text,/future English reason/);
- assert.match(text,/действуют в режиме «Полный прокси» \(split\)/);assert.match(text,/Записей без префикса: 4;/);
- assert.doesNotMatch(text,/apply in routing mode split only/,'a known note code must be shown translated');
+ assert.match(text,/становятся правилами прямой маршрутизации в выбранном профиле/);assert.match(text,/Записей без префикса: 4;/);
+ assert.doesNotMatch(text,/become direct rules in the selected routing profile/,'a known note code must be shown translated');
  assert.equal(h.nodes().some(n=>n.parsedFrom),false,'report text parsed as HTML');
  await h.click('Профиль Default');assert.match(url.value,/HAPP\/DEFAULT\.JSON$/);
 });
@@ -733,7 +783,7 @@ test('RoscomVPN import asks for confirmation that names the replacement and the 
  assert.match(question,/заменит текущую политику маршрутизации/);assert.match(question,/резервная копия/);assert.match(question,/«Восстановить резервную копию»/);
  h.browser.confirmReply=true;await h.click('Импортировать профиль RoscomVPN');
  const reqs=h.requests();
- assert.deepEqual(reqs.find(r=>r.operation==='routing-roscomvpn-import'),{method:'write',operation:'routing-roscomvpn-import',routing:{accepted:true,url:WHITELIST}});
+ assert.deepEqual(reqs.find(r=>r.operation==='routing-roscomvpn-import'),{method:'write',operation:'routing-roscomvpn-import',routing:{profile:'split',accepted:true,url:WHITELIST}});
  assert.deepEqual(reqs.filter(r=>r.operation==='routing-roscomvpn-status').map(r=>r.method),['read','read','read']);
  assert.match(h.text(),/Установлено: прежняя политика сохранена как резервная копия/);assert.match(h.text(),/Резервная копия|резервная копия/);
  assert.ok(h.transport.notes.some(n=>/Применено к новым соединениям/.test(n.text)));
@@ -759,13 +809,14 @@ test('RoscomVPN profile file goes through the chunked staging, then the import n
   if(r.operation==='routing-import-chunk')return {ok:true,data:{received:r.routing.offset}};
   if(r.operation==='routing-roscomvpn-import')return {ok:true,data:{...roscomResult(false),pending:false,source:'uploaded file'}};
  });
+ await h.selectProfile('tunnel');
  const input=h.nodes().find(n=>n.tag==='input'&&n.attrs.type==='file'&&/deeplink/.test(n.attrs.accept));
  input.files=[{name:'DEFAULT.DEEPLINK',size:data.length,arrayBuffer:async()=>data.buffer.slice(data.byteOffset,data.byteOffset+data.length)}];
  await h.click('Предпросмотр');
  const writes=h.requests().filter(r=>r.method==='write');
  assert.deepEqual(writes.map(r=>r.operation),['routing-import-begin','routing-import-chunk','routing-roscomvpn-import']);
- assert.deepEqual(writes[0].routing,{size:data.length,sha256:sum});
- assert.deepEqual(writes[2].routing,{dry_run:true,staging_id:'fedcba9876543210'});
+ assert.deepEqual(writes[0].routing,{profile:'tunnel',size:data.length,sha256:sum});
+ assert.deepEqual(writes[2].routing,{profile:'tunnel',dry_run:true,staging_id:'fedcba9876543210'});
  input.files=[{name:'big.json',size:1024*1024+1,arrayBuffer:async()=>new ArrayBuffer(1)}];const count=h.requests().length;await h.click('Предпросмотр');assert.equal(h.requests().length,count,'oversized profile sent');
 });
 test('LuCI translates every RoscomVPN issue and note code the router emits, with the same English text',()=>{

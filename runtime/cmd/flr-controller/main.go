@@ -149,6 +149,22 @@ func main() {
 		fail(config.Prepare(*profiles, "eth1"))
 		return
 	}
+	if command == "run" {
+		var explicitPolicy *policy.Policy
+		if *dir != "" {
+			var err error
+			explicitPolicy, err = policy.Load(*dir)
+			fail(err)
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer cancel()
+		// Run owns singleton exclusion before reading/recovering private state.
+		err := controller.New(controller.DefaultSettings()).Run(ctx, explicitPolicy)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			fail(err)
+		}
+		return
+	}
 	var p *policy.Policy
 	var e error
 	if *dir == "" {
@@ -163,16 +179,6 @@ func main() {
 	fail(e)
 	if command == "validate" {
 		show(map[string]any{"valid": true, "version": version})
-		return
-	}
-	if command == "run" {
-		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-		defer cancel()
-		// Run owns singleton exclusion before reading/recovering private state.
-		e = controller.New(controller.DefaultSettings()).Run(ctx, p)
-		if e != nil && !errors.Is(e, context.Canceled) {
-			fail(e)
-		}
 		return
 	}
 	if command == "dns-test" {

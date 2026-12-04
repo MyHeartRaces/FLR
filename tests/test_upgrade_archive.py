@@ -38,6 +38,15 @@ EXPECTED = {
     'migration-v1/profiles.json', 'migration-v1/primary-awg.conf',
     'migration-v1/gecko.json', 'migration-v1/vless.json',
 }
+EXPECTED |= {
+    f'routing-tunnel/{name}' for name in EXPECTED
+    if name == 'custom-rules.json' or name.startswith(('policy/', 'policy.backup/'))
+}
+EXPECTED.add('routing-tunnel/policy.source')
+EXPECTED |= {
+    'routing-tunnel/policy.swap/' + name.removeprefix('policy/')
+    for name in EXPECTED if name.startswith('policy/')
+}
 
 class Preservation(unittest.TestCase):
     def test_future_backup_manifest_preserves_only_durable_state(self):
@@ -173,6 +182,25 @@ class ArchivePreflight(unittest.TestCase):
                 self.write_archive()
                 self.assertNotEqual(self.run_preflight().returncode, 0)
                 self.entries['etc/flr-runtime/' + name] = raw
+
+    def test_tunnel_profile_file_only_restore_and_explicit_private_directory(self):
+        tunnel = 'etc/flr-runtime/routing-tunnel'
+        name = f'{tunnel}/custom-rules.json'
+        self.entries[name] = b'{"format":"flr-custom-routing-rules","version":1,"rules":[]}'
+        source = f'{tunnel}/policy.source'
+        self.entries[source] = b'image\n'
+        self.write_archive()
+        result = self.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue({name, source}.issubset(json.loads(result.stdout)['files']))
+        member = tarfile.TarInfo(tunnel)
+        member.type, member.mode = tarfile.DIRTYPE, 0o755
+        self.write_archive(member)
+        self.assertNotEqual(self.run_preflight().returncode, 0)
+        member.mode = 0o700
+        self.write_archive(member)
+        result = self.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_backup_with_pending_rejected(self):
         del self.entries['etc/flr-runtime/backup/dhcp']

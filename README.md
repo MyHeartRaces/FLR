@@ -29,9 +29,10 @@ latency in online games.
   The VPN kill switch protects tunneled destinations in Full proxy and Tunnel.
 - Compat-locked engine updates: a release that breaks a working connection is
   blocked and the last compatible version stays ([docs/ENGINE-UPDATES.md](docs/ENGINE-UPDATES.md)).
-- Reproducible builds on pinned OpenWrt 25.12 containers, feeds and kernel ABI.
-- Neutral default routing: local destinations stay local, everything else goes
-  through the VPN. Your own routing lists are a private overlay.
+- Image builds resolve the current stable OpenWrt release and record the
+  matching containers, feeds, kernel ABI and engine artifacts for that build.
+- Local destinations stay local. Unlisted public traffic uses the VPN in Full
+  proxy and the ISP in Tunnel. Each mode can use its own private routing lists.
 
 ## Build
 
@@ -60,8 +61,9 @@ the router and keep a recovery path before flashing anything
 ## Private policy overlay
 
 This repository ships no routing lists, DNS settings or connection profiles.
-You install your own policy on the router under `/etc/flr-runtime/policy`;
-see [policy/README.md](policy/README.md). Server profiles (keys, endpoints) are
+Install the Full proxy overlay under `/etc/flr-runtime/policy` and the Tunnel
+overlay under `/etc/flr-runtime/routing-tunnel/policy`.
+[Policy layout and management](policy/README.md). Server profiles (keys, endpoints) are
 imported on the device and never belong in Git.
 
 ## Documentation
@@ -77,5 +79,5 @@ imported on the device and never belong in Git.
 
 ## Status
 
-Version 0.8 is in development. The project grew out of the author's earlier
+Version 0.9 is in development. The project grew out of the author's earlier
 VPN projects and shares no code or infrastructure with them.

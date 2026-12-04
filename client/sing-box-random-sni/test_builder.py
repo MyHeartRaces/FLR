@@ -27,6 +27,47 @@ class BuilderTests(unittest.TestCase):
             self.assertIn('source archive SHA256 mismatch', result.stderr)
             self.assertFalse((root/'workspace').exists())
 
+    def test_prepare_replays_newer_ci_source_selection_offline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            commit = 'a' * 40
+            upstream_version = '9.0.0'
+            files = {'cmd/sing-box/main.go': b'package main\n',
+                     'option/hysteria2.go': b'type Hysteria2OutboundOptions struct {\n}\n',
+                     'protocol/hysteria2/outbound.go': b'import (\n\t"context"\n)\n\tvar salamanderPassword string\n'}
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as archive:
+                for name, body in files.items():
+                    entry = tarfile.TarInfo('sing-box-' + commit + '/' + name)
+                    entry.size = len(body)
+                    archive.addfile(entry, io.BytesIO(body))
+            source_archive = root / 'source.tar.gz'
+            source_archive.write_bytes(data.getvalue())
+            source = BUILD.sing_box_patch.extract_source(data.getvalue(), commit, root / 'fixture')
+            patch = BUILD.sing_box_patch.load_patch(HERE)
+            proof = BUILD.sing_box_patch.apply_patch(source, patch, exact_inputs=False)
+            reference = json.loads((HERE.parents[1] / 'build/versions.lock.json').read_text())['sing_box']
+            pin = {
+                **reference, 'upstream_version': upstream_version, 'upstream_tag': f'v{upstream_version}',
+                'upstream_commit': commit, 'upstream_tree': 'b' * 40,
+                'packaging': 'official-stable-source-build', 'version': f'{upstream_version}-flr-random-sni.1',
+                'package_version': f'{upstream_version}.1', 'go_version': '1.99.2',
+                'source_url': 'https://codeload.github.com/SagerNet/sing-box/tar.gz/' + commit,
+                'source_sha256': BUILD.sha(data.getvalue()),
+                'patch': {**reference['patch'], **{key: proof[key] for key in
+                    ('manifest_sha256', 'original_tree_sha256', 'patched_tree_sha256')}},
+            }
+            selection = {'format': 'flr-sing-box-selection-v1', 'source_commit': 'c' * 40, 'source_pin': pin}
+            (root / 'selection.json').write_text(json.dumps(selection))
+            workspace = root / 'workspace'
+            result = subprocess.run(['python3', str(HERE / 'build.py'), '--archive', str(source_archive),
+                '--workdir', str(workspace), '--selection-dir', str(root), '--prepare-only'],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = json.loads((workspace / 'receipt.json').read_text())
+            self.assertEqual(saved['upstream_version'], upstream_version)
+            self.assertEqual(saved['patched_tree_sha256'], proof['patched_tree_sha256'])
+
 
 class SharedPatchLogicTests(unittest.TestCase):
     """build.py shares its patch logic with the CI firmware build (ci/sing_box_patch.py)."""

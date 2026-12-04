@@ -53,20 +53,21 @@ func TestCompressedPointerLoopAndInvalidQuestionsRejected(t *testing.T) {
 		t.Fatal("ambiguous multi-question request accepted")
 	}
 }
-func TestSharedIPVPNBindingWinsAndRenewalSurvivesOldExpiry(t *testing.T) {
+func TestSharedIPBindingRenewalSurvivesOldExpiry(t *testing.T) {
 	now := time.Unix(1000, 0)
 	s := NewBindings()
 	ip := netip.MustParseAddr("8.8.8.8")
 	s.Replace(now, View{ID: "direct", Class: contract.Direct}, "bank.example", []AddressTTL{{IP: ip, TTL: 10 * time.Second}})
 	s.Replace(now, View{ID: "vpn", Class: contract.General}, "vpn.example", []AddressTTL{{IP: ip, TTL: 5 * time.Second}})
-	if got := s.Snapshot(now)[ip].Class; got != contract.General {
-		t.Fatal("direct CDN binding overrode VPN", got)
+	vpn := mappingTarget{IP: ip, Set: "services4"}
+	if got := s.Snapshot(now)[vpn]; !got.Equal(now.Add(5 * time.Second)) {
+		t.Fatal("direct CDN answer changed the VPN timeout", got)
 	}
 	s.Replace(now.Add(4*time.Second), View{ID: "vpn", Class: contract.General}, "vpn.example", []AddressTTL{{IP: ip, TTL: 20 * time.Second}})
-	if got := s.Snapshot(now.Add(6 * time.Second))[ip].Class; got != contract.General {
+	if got := s.Snapshot(now.Add(6 * time.Second))[vpn]; !got.Equal(now.Add(24 * time.Second)) {
 		t.Fatal("old expiry deleted renewed binding", got)
 	}
-	if _, ok := s.Snapshot(now.Add(30 * time.Second))[ip]; ok {
+	if len(s.Snapshot(now.Add(30*time.Second))) != 0 {
 		t.Fatal("expired mappings retained")
 	}
 }
@@ -133,6 +134,10 @@ func TestCacheSeparatesViewsGenerationsAndAgesTTL(t *testing.T) {
 	got, ok := c.Get(v, q, now.Add(5*time.Second))
 	if !ok || got.Id != q.Id || got.Answer[0].Header().Ttl != 15 {
 		t.Fatal("cache returned old ID/TTL")
+	}
+	got, ok = c.Get(v, q, now.Add(5500*time.Millisecond))
+	if !ok || got.Answer[0].Header().Ttl != 14 {
+		t.Fatal("cached TTL exceeded the remaining lifetime")
 	}
 	if _, ok = c.Get(v, q, now.Add(21*time.Second)); ok {
 		t.Fatal("expired DNS cache returned")
@@ -212,31 +217,40 @@ func TestReturnedTTLNeverOutlivesBoundedMappings(t *testing.T) {
 }
 
 func TestRequiredAndServiceMappingsKeepDeviceGamingPriority(t *testing.T) {
-	if MappingSet(Binding{Class: contract.General, Source: "vpn-required"}) != "required4" {
+	if mappingSet(View{Class: contract.General, Source: "vpn-required"}) != "required4" {
 		t.Fatal("mandatory VPN override lost")
 	}
-	if MappingSet(Binding{Class: contract.General, Source: "vpn-services"}) != "services4" {
+	if mappingSet(View{Class: contract.General, Source: "vpn-services"}) != "services4" {
 		t.Fatal("service override wrongly bypasses gaming profile")
 	}
-	if MappingSet(Binding{Class: contract.Direct, Source: "direct-essential"}) != "essential4" {
+	if mappingSet(View{Class: contract.Direct, Source: "direct-essential"}) != "essential4" {
 		t.Fatal("bank priority lost")
 	}
 }
 
-func TestMandatorySharedIPBindingWinsOverServiceRegardlessOfOrder(t *testing.T) {
-	now := time.Now()
-	ip := netip.MustParseAddr("104.16.124.96")
+func TestMandatoryAndServiceBindingsKeepIndependentTimeouts(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ip := netip.MustParseAddr("203.0.113.10")
+	required := mappingTarget{IP: ip, Set: "required4"}
+	service := mappingTarget{IP: ip, Set: "services4"}
 	for _, reverse := range []bool{false, true} {
 		s := NewBindings()
-		views := []View{{ID: "service", Class: contract.General, Source: "vpn-services"}, {ID: "required", Class: contract.General, Source: "vpn-required"}}
+		answers := []struct {
+			view View
+			ttl  time.Duration
+		}{
+			{View{ID: "service", Class: contract.General, Source: "vpn-services"}, time.Minute},
+			{View{ID: "required", Class: contract.General, Source: "vpn-required"}, 10 * time.Second},
+		}
 		if reverse {
-			views[0], views[1] = views[1], views[0]
+			answers[0], answers[1] = answers[1], answers[0]
 		}
-		for _, v := range views {
-			s.Replace(now, v, v.ID, []AddressTTL{{IP: ip, TTL: time.Minute}})
+		for _, answer := range answers {
+			s.Replace(now, answer.view, answer.view.ID, []AddressTTL{{IP: ip, TTL: answer.ttl}})
 		}
-		if MappingSet(s.Snapshot(now)[ip]) != "required4" {
-			t.Fatal("mandatory binding downgraded by shared CDN service", reverse)
+		got := s.Snapshot(now)
+		if !got[required].Equal(now.Add(10*time.Second)) || !got[service].Equal(now.Add(time.Minute)) {
+			t.Fatalf("shared answers changed each other's expiry: %v", got)
 		}
 	}
 }
@@ -248,21 +262,24 @@ func TestOutstandingIPv4BindingsSurviveOtherAnswersAndRotation(t *testing.T) {
 	s := NewBindings()
 	vpn := View{ID: "general", Class: contract.General, Source: "vpn-required"}
 	direct := View{ID: "direct", Class: contract.Direct}
+	required := mappingTarget{IP: a, Set: "required4"}
+	ordinaryDirect := mappingTarget{IP: a, Set: "direct_domains4"}
 	s.Replace(now, direct, "direct.ru", []AddressTTL{{IP: a, TTL: time.Hour}})
 	s.Replace(now, vpn, "mirror.ru", []AddressTTL{{IP: a, TTL: time.Minute}})
 	s.Replace(now.Add(time.Second), vpn, "mirror.ru", nil)
-	if s.Snapshot(now.Add(2 * time.Second))[a].Class != contract.General {
+	if _, ok := s.Snapshot(now.Add(2 * time.Second))[required]; !ok {
 		t.Fatal("AAAA/NODATA erased issued IPv4 VPN binding")
 	}
 	s.Replace(now.Add(5*time.Second), vpn, "mirror.ru", []AddressTTL{{IP: a, TTL: time.Second}, {IP: b, TTL: 10 * time.Second}})
-	if s.Snapshot(now.Add(8 * time.Second))[a].Class != contract.General {
+	if _, ok := s.Snapshot(now.Add(8 * time.Second))[required]; !ok {
 		t.Fatal("shortened TTL erased outstanding client answer")
 	}
 	s.Replace(now.Add(10*time.Second), vpn, "mirror.ru", []AddressTTL{{IP: b, TTL: time.Minute}})
-	if s.Snapshot(now.Add(20 * time.Second))[a].Class != contract.General {
+	if _, ok := s.Snapshot(now.Add(20 * time.Second))[required]; !ok {
 		t.Fatal("rotated A RRset erased old cached address")
 	}
-	if s.Snapshot(now.Add(61 * time.Second))[a].Class != contract.Direct {
+	left := s.Snapshot(now.Add(61 * time.Second))
+	if _, ok := left[required]; ok || left[ordinaryDirect].IsZero() {
 		t.Fatal("expired binding retained indefinitely")
 	}
 }

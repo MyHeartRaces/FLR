@@ -26,10 +26,10 @@ PROJECT=Path(__file__).resolve().parents[1]
 def receipt(pin=PIN):
  targets={}
  for arch,data in [('amd64',b'HOST_PUBLIC_FIXTURE'*8),('arm64',b'ARM_PUBLIC_FIXTURE'*8)]:
-  targets['linux/'+arch]={'sha256':hashlib.sha256(data).hexdigest(),'size':len(data),'go_version':'go1.26.8','tags':pin['tags'][:],'cgo_enabled':False,'linked_modules':['github.com/sagernet/sing']}
- return {'version':1,'asset_kind':'source-build','upstream_version':pin['upstream_version'],'custom_version':pin['version'],'capabilities':pin['capabilities'][:],'upstream_commit':pin['upstream_commit'],'source_url':pin['source_url'],'source_sha256':pin['source_sha256'],'go_mod_sha256':GO_MOD,'go_sum_sha256':GO_SUM,'patch':{**{k:pin['patch'][k] for k in ('manifest_sha256','original_tree_sha256','patched_tree_sha256')},'payload_sha256':{'random_sni.go':'c'*64},'offline_tests_passed':True},'go_version':pin['go_version'],'tags':pin['tags'][:],'cgo_enabled':False,'targets':targets,'linked_modules':['github.com/sagernet/sing'],'hardware_tested':False,'end_to_end_tested':False}
+  targets['linux/'+arch]={'sha256':hashlib.sha256(data).hexdigest(),'size':len(data),'go_version':'go'+pin['go_version'],'tags':pin['tags'][:],'cgo_enabled':False,'linked_modules':['github.com/sagernet/sing']}
+ return {'version':1,'asset_kind':'source-build','upstream_version':pin['upstream_version'],'custom_version':pin['version'],'capabilities':pin['capabilities'][:],'upstream_commit':pin['upstream_commit'],'source_url':pin['source_url'],'source_sha256':pin['source_sha256'],'go_mod_sha256':GO_MOD,'go_sum_sha256':GO_SUM,'patch':{**{k:pin['patch'][k] for k in ('manifest_sha256','original_tree_sha256','patched_tree_sha256')},'payload_sha256':{'random_sni.go':'c'*64},'offline_tests_passed':True},'go_version':pin['go_version'],'tags':pin['tags'][:],'cgo_enabled':False,'targets':targets,'linked_modules':['github.com/sagernet/sing'],'hardware_tested':False,'end_to_end_tested':False,**{key:pin[key] for key in ('upstream_tag','upstream_tree') if key in pin}}
 
-def fixture_binary(arch='arm64',compiler='go1.26.8',cgo='0',tags=None,modules='github.com/sagernet/sing',dynamic=False,markers=True):
+def fixture_binary(arch='arm64',compiler='go1.26.8',cgo='0',tags=None,modules='github.com/sagernet/sing',dynamic=False,markers=True,version=PIN['version']):
  def encoded(raw):
   if isinstance(raw,str):raw=raw.encode()
   n=len(raw);head=bytearray()
@@ -39,7 +39,7 @@ def fixture_binary(arch='arm64',compiler='go1.26.8',cgo='0',tags=None,modules='g
  if dynamic:
   elf[32:40]=(64).to_bytes(8,'little');elf[54:56]=(56).to_bytes(2,'little');elf[56:58]=(1).to_bytes(2,'little');elf[64:68]=(2).to_bytes(4,'little')
  text='path\tgithub.com/sagernet/sing-box/cmd/sing-box\nmod\tgithub.com/sagernet/sing-box\t(devel)\ndep\t'+modules+'\tv0.1.0\nbuild\t-tags='+','.join(tags or PIN['tags'])+'\nbuild\tCGO_ENABLED='+cgo+'\nbuild\tGOOS=linux\nbuild\tGOARCH='+arch+'\n'
- tail=(PIN['version']+'\0flr_random_sni_suffix\0'+PIN['capabilities'][0]).encode() if markers else b''
+ tail=(version+'\0flr_random_sni_suffix\0'+PIN['capabilities'][0]).encode() if markers else b''
  return bytes(elf)+b'\xff Go buildinf:'+bytes([8,2])+b'\0'*16+encoded(compiler)+encoded(b'0'*16+text.encode()+b'1'*16)+tail
 
 class SourceBuildContract(unittest.TestCase):

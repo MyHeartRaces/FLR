@@ -60,6 +60,10 @@ Rules:
   `/usr/bin` but not the lock; the lock then follows the image's binary and
   keeps the blocked list.
 
+A rebuild with a newer Go compiler can produce a new hash at the same
+sing-box version. New firmware uses the rebuilt binary. Delivery through the
+in-place update channel requires a newer sing-box version or FLR patch revision.
+
 ## 3. Router: `flr-controller engine`
 
 Config `/etc/flr-runtime/engine-update.json`; absent or `"enabled": false`
@@ -168,9 +172,9 @@ profile are operator inputs. [Server updater configuration](../server/engine-upd
 
 ## 5. CI engine channel
 
-Workflow `engine-channel.yml` (weekly and on demand) builds the patched
-sing-box through the same pinned path as the image, runs the existing
-compatibility checks, and publishes:
+Workflow `engine-channel.yml` (weekly and on demand) resolves the current
+stable sing-box release, builds it with the FLR patch and runs the same native
+compatibility checks as the image build. It publishes:
 
 - an immutable release `engines-<YYYYMMDD>-<run>` with the binaries and
   `channel.json`;
@@ -192,7 +196,7 @@ not reset every week.
 ## 6. Trust
 
 - Manifest and binaries come over HTTPS from GitHub, through the tunnel.
-  Every binary is pinned by sha256 in the manifest.
+  The manifest records the SHA-256 of every selected binary.
 - Optional ed25519 signature over `channel.json`. Generating the signing key
   is a separate, owner-approved step; until then signatures are off and
   `require_signature` stays false.

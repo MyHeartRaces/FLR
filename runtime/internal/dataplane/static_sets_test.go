@@ -148,6 +148,27 @@ func TestRoutingModePublishesActiveDeviceProfiles(t *testing.T) {
 	}
 }
 
+func TestOverlappingDNSRulesRespectSharedAddressPriority(t *testing.T) {
+	p, err := policy.Load("../policy/testdata/split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := Build(p.ForTunnelProfile(), Options{LAN: "br-lan", WAN: "eth1", Selection: contract.Selection{General: contract.AWG, Games: contract.Gecko}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each earlier rule yields to the later higher-priority live DNS sets.
+	for _, want := range []string{
+		"ip daddr @custom_direct_dns4 ip daddr != @required4 ip daddr != @games4 ip daddr != @services4 ct mark set",
+		"ip daddr @essential4 ip daddr != @games4 ip daddr != @services4 ct mark set",
+		"ip daddr @games4 ip daddr != @services4 ct mark set",
+	} {
+		if !strings.Contains(batch.Nft, want) {
+			t.Errorf("missing shared-address rule: %s", want)
+		}
+	}
+}
+
 func TestPrepareRoutingBootGuardRefreshesOwnedInclude(t *testing.T) {
 	p := mustPolicy(t).ForMode(policy.ModeDirect)
 	o := Options{LAN: "br-lan", WAN: "eth1", Selection: contract.Selection{General: contract.Down, Games: contract.Down}}
