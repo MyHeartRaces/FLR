@@ -159,6 +159,7 @@ func (m *Manager) retireSlot(reason string) bool {
 		m.deselectConnection()
 	}
 	s.slot = nil
+	s.manualAWGHandoff = false
 	s.warm = false
 	m.active = nil
 	m.slotCleanupPending = false

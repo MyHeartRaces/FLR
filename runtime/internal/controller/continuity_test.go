@@ -50,3 +50,26 @@ func TestPendingChannelCleanupIsVisibleWithoutClaimingDesiredSelection(t *testin
 		t.Fatal("cleanup failure hidden by pending snapshot suppression")
 	}
 }
+
+func TestPendingManualAWGHandoffReportsDesiredAWGWithoutMovingTraffic(t *testing.T) {
+	c := New(Settings{Version: 2})
+	old := contract.Selection{General: contract.Gecko, Games: contract.Gecko}
+	desired := contract.Selection{General: contract.AWG, Games: contract.AWG}
+	c.selection = old
+	c.activeConnection = &connection.Summary{ID: "h", Family: "hy2"}
+	c.transportState = transport.Snapshot{Generation: c.choiceEpoch, Selection: old, ActiveConnection: c.activeConnection}
+	c.publishSelection = func(contract.Selection) error {
+		t.Fatal("a pending handoff must not republish the route")
+		return nil
+	}
+	next := c.transportState
+	next.Pending = true
+	next.DesiredConnection = &connection.Summary{ID: "a", Family: "awg"}
+	next.DesiredSelection = &desired
+	c.publishTransport(c.transportState, next)
+	p := c.Status().Proxy
+	if !p.Pending || p.ActiveConnection == nil || p.ActiveConnection.ID != "h" || p.Selection != old ||
+		p.DesiredConnection == nil || p.DesiredConnection.ID != "a" || p.DesiredSelection == nil || *p.DesiredSelection != desired {
+		t.Fatalf("actual and pending routes were not reported separately: active=%v desired=%v", p.ActiveConnection, p.DesiredConnection)
+	}
+}

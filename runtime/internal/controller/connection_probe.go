@@ -143,7 +143,7 @@ func (c *Controller) testConnection(ctx context.Context, id string, expectedGene
 	c.roamSuspended = true
 	c.adminMu.Unlock()
 	defer cancel()
-	next := guard.manager.StepConnections(probeCtx, time.Now(), registry, selection, order, guard.Epoch)
+	next := guard.manager.StepConnectionTest(probeCtx, time.Now(), registry, selection, order, guard.Epoch)
 	if next.ProbeConnection == id {
 		result.Measured, result.TCP, result.UDP = next.LastProbe.Measured, next.LastProbe.TCP, next.LastProbe.UDP
 	}

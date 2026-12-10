@@ -22,6 +22,9 @@ type connectionState struct {
 	native *connection.Connection
 	health map[string]health.State
 	cursor string
+	// A manual switch to native AWG may retain the working Hysteria slot
+	// while AWG qualifies and afterward for the slot's established flows.
+	manualAWGHandoff bool
 	// nativeCleanupRetry is the candidate owed one retry before skipping the AWG family.
 	nativeCleanupRetry string
 	// warm marks a slot started as a standby that has not carried new flows.
@@ -121,6 +124,7 @@ func (m *Manager) RequestGeneration(generation uint64) {
 func (m *Manager) clearConnection(reason ...string) bool {
 	if m.connections != nil {
 		m.connections.active = nil
+		m.connections.manualAWGHandoff = false
 	}
 	m.state.ActiveConnection = nil
 	m.state.AttemptSequence = 0
@@ -155,7 +159,12 @@ func (m *Manager) freshGeneration(generation uint64) bool {
 	if m.requestedGeneration.Load() == generation {
 		return true
 	}
-	m.clearConnection()
+	// A stale probe cannot publish new resources. Leave an already active,
+	// healthy Hysteria slot to the next choice so it can qualify an AWG
+	// candidate without taking the slot down.
+	if !m.hasHealthyHysteriaSlot() {
+		m.clearConnection()
+	}
 	m.state.Pending = true
 	m.state.Reason = "new selection pending"
 	return false
@@ -175,6 +184,8 @@ func (m *Manager) selectConnection(c connection.Connection, state health.State, 
 	}
 	m.state.Generation = generation
 	m.state.Pending = false
+	m.state.DesiredConnection = nil
+	m.state.DesiredSelection = nil
 	m.state.Reason = ""
 	m.state.LastError = ""
 	channel := contract.Gecko
@@ -287,6 +298,30 @@ func (m *Manager) nativeProbe(ctx context.Context, now time.Time, c connection.C
 // backend that still owns older flows. Both configured paths are probed in the
 // same bounded round; qualification never tears down the healthy other path.
 func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *connection.Registry, selection connection.Selection, order connection.Order, generation uint64) Snapshot {
+	return m.stepConnections(ctx, now, registry, selection, order, generation, true)
+}
+
+// StepConnectionTest keeps the temporary test's existing activation and
+// restoration behavior. Its selection is not the owner's persistent choice.
+func (m *Manager) StepConnectionTest(ctx context.Context, now time.Time, registry *connection.Registry, selection connection.Selection, order connection.Order, generation uint64) Snapshot {
+	return m.stepConnections(ctx, now, registry, selection, order, generation, false)
+}
+
+func (m *Manager) hasHealthyHysteriaSlot() bool {
+	s := m.connectionState()
+	active := m.state.ActiveConnection
+	if m.stableEgress || m.cleanupPending || m.slotCleanupPending ||
+		s.slot == nil || s.slot.Family != "hy2" || s.warm ||
+		s.active == nil || connectionKey(*s.active) != connectionKey(*s.slot) ||
+		active == nil || active.ID != s.slot.ID || active.Revision != s.slot.Revision ||
+		m.state.Selection.General != contract.Gecko {
+		return false
+	}
+	state := s.health[connectionKey(*s.slot)]
+	return state.Healthy()
+}
+
+func (m *Manager) stepConnections(ctx context.Context, now time.Time, registry *connection.Registry, selection connection.Selection, order connection.Order, generation uint64, allowHandoff bool) Snapshot {
 	m.RequestGeneration(generation)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -304,10 +339,16 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 		return m.state
 	}
 	m.state.LastProbe, m.state.ProbeConnection = health.Result{}, ""
+	m.state.DesiredConnection, m.state.DesiredSelection = nil, nil
 	available := map[string]connection.Connection{}
 	stored := map[string]bool{}
+	var existingSlot connection.Connection
 	for _, c := range registry.Connections {
-		stored[connectionKey(c)] = true
+		key := connectionKey(c)
+		stored[key] = true
+		if s.slot != nil && c.Enabled && key == connectionKey(*s.slot) {
+			existingSlot = c
+		}
 	}
 	rank := map[string]int{}
 	for i, c := range candidates {
@@ -325,6 +366,7 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 			delete(s.warmRetries, key)
 		}
 	}
+	manualAWG := allowHandoff && selection.Mode == "connection" && len(candidates) == 1 && candidates[0].Family == "awg"
 	changed := m.state.Generation != generation || m.state.Requested != selection
 	if changed {
 		s.cursor = ""
@@ -332,11 +374,19 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 		s.latency = autoLatencyWindow{}
 		s.timedSlot = ""
 		m.anchorEvidence = anchorEvidence{}
-		// A new explicit choice is allowed to retire the previous resources. Merely
-		// changing priority metadata keeps the same intent generation and affinity.
-		if (s.active != nil || s.slot != nil || s.admission != nil || s.quarantine) && !m.clearConnection() {
+		healthySlot := existingSlot.ID != "" && m.hasHealthyHysteriaSlot()
+		cancelHandoff := allowHandoff && s.manualAWGHandoff && healthySlot &&
+			selection.Mode == "connection" && selection.ID == existingSlot.ID
+		s.manualAWGHandoff = manualAWG && healthySlot
+		retirePrevious := !s.manualAWGHandoff && !cancelHandoff
+		if retirePrevious && (s.active != nil || s.slot != nil || s.admission != nil || s.quarantine) && !m.clearConnection() {
 			return m.state
 		}
+	}
+	if s.manualAWGHandoff && manualAWG && existingSlot.ID != "" {
+		// The old slot is available for existing traffic and health monitoring.
+		// It is not a candidate for the manual AWG choice.
+		available[connectionKey(existingSlot)] = existingSlot
 	}
 	m.state.Requested, m.state.Generation = selection, generation
 	m.state.Pending = false
@@ -438,8 +488,16 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 			return m.state
 		}
 	}
+	holdingSlot := s.manualAWGHandoff && manualAWG && m.hasHealthyHysteriaSlot()
+	if holdingSlot {
+		desired := candidates[0].Summary()
+		channels := contract.Selection{General: contract.AWG, Games: contract.AWG}
+		m.state.DesiredConnection = &desired
+		m.state.DesiredSelection = &channels
+		m.state.Pending = true
+	}
 	anchorFailed := m.anchorFailed(s.active, anchorSample)
-	if s.active != nil {
+	if s.active != nil && !holdingSlot {
 		c := s.active.Clone()
 		key := connectionKey(c)
 		state := s.health[key]
@@ -498,14 +556,16 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 	// Owner decision: a healthy warm standby wins before the ordered sweep, so
 	// a second AWG connection is tried only if the standby fails
 	// (docs/ROUTER-API.md, "Warm reserve").
-	if s.slot != nil {
+	if s.slot != nil && !s.manualAWGHandoff {
 		state := s.health[connectionKey(*s.slot)]
 		if state.Healthy() && (!m.stableEgressAuto() || m.qualifiedStableEgressCarrier(now, s.slot, state)) {
 			m.selectObservedConnection(ctx, available[connectionKey(*s.slot)], state, generation, previousOwner, "fallback", slotSample)
 			return m.state
 		}
 	}
-	m.deselectConnection()
+	if !holdingSlot {
+		m.deselectConnection()
+	}
 	start := 0
 	if s.cursor != "" {
 		for i, c := range candidates {

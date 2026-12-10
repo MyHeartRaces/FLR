@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +106,107 @@ func TestConnectionPinnedAndTransportFailuresHaveNoHiddenFallback(t *testing.T) 
 		}
 	}
 }
+func TestManualAWGHandoffPreservesHealthyHysteriaUntilQualified(t *testing.T) {
+	a := managedConnection(t, "awg", "a", 10)
+	h := managedConnection(t, "hy2", "h", 20)
+	r := &connection.Registry{Version: 2, Connections: []connection.Connection{a, h}}
+	order := connection.DefaultOrder(r)
+	backend := &fakeBackend{}
+	native := &fakeAWG{good: map[string]bool{"a": true}}
+	var cleaned []contract.Channel
+	quiesced := 0
+	m := New(backend, func(context.Context, profile.Profile) health.Result {
+		return health.Result{Measured: true, TCP: true, UDP: true}
+	}, func() error { quiesced++; return nil })
+	m.SetAWGBackend(native)
+	m.SetChannelCleanup(func(ch contract.Channel, _ string) error {
+		cleaned = append(cleaned, ch)
+		return nil
+	})
+	now := time.Unix(100, 0)
+	old := connection.Selection{Mode: "connection", ID: "h"}
+	requested := connection.Selection{Mode: "connection", ID: "a"}
+	s := m.StepConnections(context.Background(), now, r, old, order, 1)
+	if s.ActiveConnection == nil || s.ActiveConnection.ID != "h" || !backend.alive {
+		t.Fatal("fixture did not publish Hysteria")
+	}
+	m.connectionState().health[connectionKey(a)] = health.State{Initialized: true, Degraded: true, Reason: "sustained_failures"}
+	quiesced = 0
+	cleaned = nil
+	for i := 1; i <= 12; i++ {
+		s = m.StepConnections(context.Background(), now.Add(time.Duration(i)*5*time.Second), r, requested, order, 2)
+		if !s.Pending || s.Requested != requested || s.Selection.General != contract.Gecko ||
+			s.ActiveConnection == nil || s.ActiveConnection.ID != "h" ||
+			s.DesiredConnection == nil || s.DesiredConnection.ID != "a" ||
+			s.DesiredSelection == nil || s.DesiredSelection.General != contract.AWG || !backend.alive {
+			t.Fatalf("recovery round %d did not preserve the working route with AWG pending: owner=%v route=%v pending=%v", i, s.ActiveConnection, s.Selection, s.Pending)
+		}
+	}
+	s = m.StepConnections(context.Background(), now.Add(65*time.Second), r, requested, order, 2)
+	if s.Pending || s.Selection.General != contract.AWG || s.ActiveConnection == nil || s.ActiveConnection.ID != "a" ||
+		s.ReserveConnection == nil || s.ReserveConnection.ID != "h" || s.ReserveWarm || !backend.alive {
+		t.Fatalf("qualified AWG did not take new flows with the old slot retained: %+v", s)
+	}
+	if quiesced != 0 || !slices.Equal(cleaned, []contract.Channel{contract.AWG}) || len(backend.starts) != 1 {
+		t.Fatalf("handoff retired or replaced a working slot: quiesces=%d cleanup=%v starts=%v", quiesced, cleaned, backend.starts)
+	}
+}
+
+func TestManualAWGHandoffFailedCandidateAndNewerChoice(t *testing.T) {
+	for _, action := range []string{"disable old route", "cancel pending request", "temporary connection test"} {
+		t.Run(action, func(t *testing.T) {
+			a := managedConnection(t, "awg", "a", 10)
+			h := managedConnection(t, "hy2", "h", 20)
+			r := &connection.Registry{Version: 2, Connections: []connection.Connection{a, h}}
+			order := connection.DefaultOrder(r)
+			backend := &fakeBackend{}
+			native := &fakeAWG{}
+			var m *Manager
+			supersede := false
+			m = New(backend, func(context.Context, profile.Profile) health.Result {
+				if supersede {
+					m.RequestGeneration(2)
+				}
+				return health.Result{Measured: true, TCP: true, UDP: true}
+			}, nil)
+			m.SetAWGBackend(native)
+			now := time.Unix(100, 0)
+			old := connection.Selection{Mode: "connection", ID: "h"}
+			requested := connection.Selection{Mode: "connection", ID: "a"}
+			m.StepConnections(context.Background(), now, r, old, order, 1)
+			supersede = true
+			stale := m.StepConnections(context.Background(), now.Add(time.Second), r, old, order, 1)
+			supersede = false
+			if !stale.Pending || stale.Selection.General != contract.Gecko || !backend.alive {
+				t.Fatal("superseded health poll tore down the active Hysteria slot")
+			}
+			if action == "temporary connection test" {
+				s := m.StepConnectionTest(context.Background(), now.Add(5*time.Second), r, requested, order, 2)
+				if s.Selection.General != contract.Down || backend.alive {
+					t.Fatal("temporary connection test inherited persistent handoff behavior")
+				}
+				return
+			}
+			s := m.StepConnections(context.Background(), now.Add(5*time.Second), r, requested, order, 2)
+			if !s.Pending || s.Selection.General != contract.Gecko || !backend.alive {
+				t.Fatal("failed AWG candidate interrupted the active Hysteria slot")
+			}
+			if action == "disable old route" {
+				r.Connections[1].Enabled = false
+				s = m.StepConnections(context.Background(), now.Add(10*time.Second), r, requested, order, 2)
+				if s.Selection.General != contract.Down || backend.alive {
+					t.Fatal("handoff kept using a disabled profile")
+				}
+				return
+			}
+			s = m.StepConnections(context.Background(), now.Add(10*time.Second), r, old, order, 3)
+			if s.Pending || s.Selection.General != contract.Gecko || len(backend.starts) != 1 || !backend.alive {
+				t.Fatal("canceling an AWG handoff restarted Hysteria")
+			}
+		})
+	}
+}
+
 func TestConnectionAWGFallbackAndRevisionIsolation(t *testing.T) {
 	a := managedConnection(t, "awg", "a", 10)
 	b := managedConnection(t, "awg", "b", 11)

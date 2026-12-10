@@ -652,9 +652,13 @@ func (c *Controller) publishTransport(before, next transport.Snapshot) {
 			c.transportState.ReserveWarm = false
 		}
 		if c.transportState.Pending {
-			c.transportState.DesiredConnection = next.ActiveConnection
-			desired := next.Selection
-			c.transportState.DesiredSelection = &desired
+			if c.transportState.DesiredConnection == nil {
+				c.transportState.DesiredConnection = next.ActiveConnection
+			}
+			if c.transportState.DesiredSelection == nil {
+				desired := next.Selection
+				c.transportState.DesiredSelection = &desired
+			}
 		}
 	}()
 	c.states = map[contract.Channel]health.State{contract.AWG: next.AWG, contract.Gecko: next.Slot}
