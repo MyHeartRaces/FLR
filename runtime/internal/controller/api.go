@@ -234,7 +234,7 @@ func deactivationMarkers(owner, pending string) bool {
 	return false
 }
 
-// HandleAPI serializes both administrative writes and transport rounds. A
+// HandleAPI serializes local administrative operations and round publication. A
 // separate file lock serializes offline CLI processes; the live controller's
 // singleton controller.lock is deliberately not reacquired here.
 func (c *Controller) HandleAPI(r control.APIRequest) (any, error) {
@@ -442,6 +442,7 @@ func (c *Controller) HandleAPI(r control.APIRequest) (any, error) {
 			DirectProxy         json.RawMessage `json:"direct_proxy"`
 			HealthPolicy        json.RawMessage `json:"health_policy"`
 			WarmReserve         json.RawMessage `json:"warm_reserve"`
+			DailySpeedTest      json.RawMessage `json:"daily_speed_test"`
 			DiscordMediaLAN     json.RawMessage `json:"discord_media_lan"`
 			DiscordMediaClients json.RawMessage `json:"discord_media_clients"`
 			RoutingMode         *string         `json:"routing_mode"`
@@ -477,6 +478,16 @@ func (c *Controller) HandleAPI(r control.APIRequest) (any, error) {
 				return nil, err
 			}
 			s.WarmReserve = storedWarmReserve(warm)
+		}
+		if len(patch.DailySpeedTest) != 0 {
+			var enabled *bool
+			if err := json.Unmarshal(patch.DailySpeedTest, &enabled); err != nil || enabled == nil || s.Version != 2 {
+				return nil, fmt.Errorf("daily_speed_test requires a boolean and unified connections")
+			}
+			s.DailySpeedTest = nil
+			if *enabled {
+				s.DailySpeedTest = enabled
+			}
 		}
 		// Publish the validated mode at the next controller reconciliation.
 		if patch.RoutingMode != nil {
@@ -710,6 +721,9 @@ func (c *Controller) safeSettings() Settings {
 		// Report the effective policy; the stored form omits the default.
 		warm := s.EffectiveWarmReserve()
 		s.WarmReserve = &warm
+		if s.DailySpeedTest == nil {
+			s.DailySpeedTest = new(bool)
+		}
 		s.RoutingMode = s.EffectiveRoutingMode()
 		q := s.effectiveTunnelQoS()
 		s.TunnelQoS = &q

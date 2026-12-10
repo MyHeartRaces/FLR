@@ -1,5 +1,6 @@
 # Explicit durable FLR state. No directory recursion or volatile sessions.
 /etc/flr-runtime/settings.json
+/etc/flr-runtime/daily-speed.json
 /etc/flr-runtime/profiles.json
 /etc/flr-runtime/primary-awg.conf
 /etc/flr-runtime/gecko.json

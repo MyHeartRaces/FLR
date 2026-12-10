@@ -26,9 +26,10 @@ import (
 const StateDir = "/etc/flr-runtime"
 
 type Settings struct {
-	DirectBypass bypass.Config `json:"direct_bypass"`
-	HealthPolicy health.Policy `json:"health_policy"`
-	WarmReserve  *WarmReserve  `json:"warm_reserve,omitempty"`
+	DirectBypass   bypass.Config `json:"direct_bypass"`
+	HealthPolicy   health.Policy `json:"health_policy"`
+	WarmReserve    *WarmReserve  `json:"warm_reserve,omitempty"`
+	DailySpeedTest *bool         `json:"daily_speed_test,omitempty"`
 	// RoutingMode selects the fallback, applicable lists, and native bypass.
 	// Stored empty for the default "split", so settings stay
 	// loadable by a 0.6 controller after a rollback.
@@ -249,6 +250,15 @@ func DecodeSettings(b []byte) (Settings, error) {
 		s.HealthPolicy, e = decodeHealthPolicy(raw)
 		if e != nil {
 			return s, e
+		}
+	}
+	if raw, ok := fields["daily_speed_test"]; ok {
+		var enabled *bool
+		if err := json.Unmarshal(raw, &enabled); err != nil || enabled == nil || s.Version != 2 {
+			return s, fmt.Errorf("daily_speed_test requires a boolean and unified connections")
+		}
+		if !*enabled {
+			s.DailySpeedTest = nil
 		}
 	}
 	if raw, ok := fields["warm_reserve"]; ok {

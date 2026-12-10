@@ -20,6 +20,7 @@ import (
 	"github.com/MyHeartRaces/FLR/runtime/internal/transport"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -74,6 +75,7 @@ type Controller struct {
 
 	mu                    sync.RWMutex
 	adminMu               sync.Mutex
+	probeMu               sync.Mutex // serializes ordinary rounds and manual connection tests
 	stateDir              string
 	registry              *profile.Registry
 	connections           *connection.Registry
@@ -147,7 +149,7 @@ type Controller struct {
 	roscom       *roscomJob
 	routingFetch routingFetcher
 	// roamSuspended mirrors what was last passed to SetRoamSuspended (held
-	// while a connection test runs). Guarded by adminMu.
+	// while a connection test runs). Guarded by probeMu during rounds and tests.
 	roamSuspended bool
 	// queueing keeps CAKE on the AWG tunnel (Settings.TunnelQoS).
 	queueing *qos.Manager
@@ -537,20 +539,23 @@ func (c *Controller) quiesceChannel(channel contract.Channel, reason string) err
 	return fmt.Errorf("unsupported cleanup channel")
 }
 func (c *Controller) round(ctx context.Context) {
+	if !c.probeMu.TryLock() {
+		return
+	}
+	defer c.probeMu.Unlock()
+
 	c.adminMu.Lock()
-	defer c.adminMu.Unlock()
-	if !c.settings.Enabled || c.transports == nil {
+	settings, manager, epoch := c.settings, c.transports, c.choiceEpoch
+	if !settings.Enabled || manager == nil || c.testOverride != nil || (c.testStatus != nil && c.testStatus.Phase == "recovery-pending") {
+		c.adminMu.Unlock()
 		return
 	}
-	if c.testOverride != nil || (c.testStatus != nil && c.testStatus.Phase == "recovery-pending") {
-		return
+	registry, order := c.continuityCandidates()
+	var legacy profile.Registry
+	if settings.Version != 2 {
+		legacy = *c.registry
+		legacy.Profiles = slices.Clone(legacy.Profiles)
 	}
-	if e := c.transports.SetHealthPolicy(c.settings.HealthPolicy); e != nil {
-		return
-	}
-	// Settings validation bounds the interval; a rejected policy only turns the
-	// warm reserve off, which is the cold-start behaviour.
-	c.transports.SetWarmReserve(c.settings.warmPolicy())
 	if c.historyPath != "" {
 		lifetime := c.ctx
 		if lifetime == nil {
@@ -558,50 +563,65 @@ func (c *Controller) round(ctx context.Context) {
 		}
 		c.wan.Start(lifetime)
 	}
-	before := c.transports.Snapshot()
-	registry, order := c.continuityCandidates()
+	c.adminMu.Unlock()
+
+	// WAN probes and carrier admission may block for their full budget. The
+	// transport manager owns that work while LuCI can read and save local state.
+	if err := manager.SetHealthPolicy(settings.HealthPolicy); err != nil {
+		return
+	}
+	manager.SetWarmReserve(settings.warmPolicy())
+	before := manager.Snapshot()
 	var next transport.Snapshot
-	if c.settings.Version == 2 {
-		c.mu.RLock()
-		testing := c.testGuard != nil
-		c.mu.RUnlock()
-		if testing != c.roamSuspended {
-			c.transports.SetRoamSuspended(testing)
-			c.roamSuspended = testing
+	if settings.Version == 2 {
+		if c.roamSuspended {
+			manager.SetRoamSuspended(false)
+			c.roamSuspended = false
 		}
-		next = c.transports.StepConnections(ctx, time.Now(), registry, c.settings.Selection, order, c.choiceEpoch)
+		next = manager.StepConnections(ctx, time.Now(), registry, settings.Selection, order, epoch)
 	} else {
 		result := health.Result{}
 		present := health.Present(contract.AWG)
 		if present {
 			result = health.Probe(ctx, contract.AWG)
 		}
-		next = c.transports.Step(ctx, time.Now(), result, present, c.registry, c.settings.PrimaryGroup, c.settings.ProfileSelection)
+		next = manager.Step(ctx, time.Now(), result, present, &legacy, settings.PrimaryGroup, settings.ProfileSelection)
+	}
+
+	c.adminMu.Lock()
+	if !c.roundCurrent(manager, epoch, settings) {
+		c.adminMu.Unlock()
+		return
 	}
 	c.publishTransport(before, next)
 	c.recordRound(next)
-	// The warm reserve runs only after the default has been published. It only
-	// launches a standby start in the background (a later StepConnections adopts
-	// it; a failover whose first proxy candidate it is waits for it within the
-	// round's budget; a failover to another proxy, a new choice, disable or
-	// shutdown cancels it) or retires a standby, so a round with a healthy
-	// default never waits for a reserve start or probe and AWG keeps its probe
-	// cadence. It never changes the selection, so the second publication is
-	// map-only bookkeeping.
-	if c.settings.Version == 2 {
-		c.mu.RLock()
-		published := !c.transportState.Pending
-		c.mu.RUnlock()
-		if published {
-			if warmed, changed := c.transports.StepWarmReserve(ctx, time.Now(), registry, c.settings.Selection, order, c.choiceEpoch); changed {
+	c.mu.RLock()
+	warm := settings.Version == 2 && !c.transportState.Pending
+	c.mu.RUnlock()
+	c.adminMu.Unlock()
+
+	// Reserve work starts only after publication of a healthy/default path.
+	// The manager checks the generation again before it touches the standby.
+	if warm {
+		if warmed, changed := manager.StepWarmReserve(ctx, time.Now(), registry, settings.Selection, order, epoch); changed {
+			c.adminMu.Lock()
+			if c.roundCurrent(manager, epoch, settings) {
 				c.publishTransport(next, warmed)
 				next = warmed
 			}
+			c.adminMu.Unlock()
 		}
 	}
 	if before.AWG.Up != next.AWG.Up || before.AWG.Reason != next.AWG.Reason || before.Slot.Up != next.Slot.Up || before.LastError != next.LastError {
 		c.saveDiagnostics()
 	}
+}
+
+// Callers hold adminMu. A request accepted during a probe wins over its result.
+func (c *Controller) roundCurrent(manager *transport.Manager, epoch uint64, settings Settings) bool {
+	return c.settings.Enabled && !c.vpnRestart && c.transports == manager && c.choiceEpoch == epoch &&
+		c.settings.Version == settings.Version && c.settings.PrimaryGroup == settings.PrimaryGroup &&
+		c.settings.ProfileSelection == settings.ProfileSelection
 }
 
 // warmPolicy is the effective warm reserve for the transport manager; the
@@ -916,6 +936,10 @@ func (c *Controller) Run(ctx context.Context, explicitPolicy *policy.Policy) err
 	go func() {
 		done <- control.Serve(ctx, c.socketLAN, func(r control.Request) (any, error) { c.adminMu.Lock(); defer c.adminMu.Unlock(); return c.Handle(r) })
 	}()
+	speedCtx, stopSpeed := context.WithCancel(ctx)
+	speedDone := make(chan struct{})
+	go func() { defer close(speedDone); c.runDailySpeedTests(speedCtx) }()
+	defer func() { stopSpeed(); <-speedDone }()
 	ticker := time.NewTicker(health.Interval)
 	defer ticker.Stop()
 	for {

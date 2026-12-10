@@ -115,7 +115,7 @@ func (c *Controller) connectionResponse() map[string]any {
 		availability[item.ID] = c.connectionAvailability(item)
 	}
 	status := c.Status()
-	return map[string]any{"connections": c.connections.Summaries(), "selection": c.settings.Selection, "order": c.settings.Order, "generation": status.Generation, "status": status, "availability": availability, "vpn_enabled": c.settings.Enabled, "rollback_pending": c.rollbackPending(), "migration_notice": c.settings.MigrationNotice}
+	return map[string]any{"connections": c.connections.Summaries(), "selection": c.settings.Selection, "order": c.settings.Order, "generation": status.Generation, "status": status, "availability": availability, "vpn_enabled": c.settings.Enabled, "rollback_pending": c.rollbackPending(), "migration_notice": c.settings.MigrationNotice, "daily_speed_results": c.dailySpeedResults()}
 }
 func (c *Controller) importedConnectionData(r control.APIRequest) ([]byte, error) {
 	data := []byte(r.Data)

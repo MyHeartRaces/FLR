@@ -68,13 +68,21 @@ return view.extend({
      }
     })];
   }
+  var speedTest=[];
+  if(typeof s.daily_speed_test==='boolean') {
+   var speedEnabled=controlE('input',{type:'checkbox','data-field':'daily_speed_test',checked:s.daily_speed_test?true:null});
+   speedTest=[E('h3',{},_('Daily speed test')),
+    E('p',{},_('Between 06:00 and 07:00 router time, download up to 4 MiB per testable connection. Results appear in Proxy → Connections.')),
+    flr.field(_('Enable daily speed test'),speedEnabled),
+    flr.action(_('Save daily speed test'),function(){return {operation:'settings',settings:{daily_speed_test:speedEnabled.checked}};})];
+  }
   var devices=E('div');
   function updateDevices(map){devices.replaceChildren(E('pre',{},[JSON.stringify(map || {},null,2)]));}
   updateDevices(s.options.profiles);
   return E('div',{class:'flr-page'},[flr.style(),E('h2',{},_('FLR settings')),
    E('p',{},_('Protocol choice, VPS connections, fallback priority and configurations are on the "Proxy" page.')),
    E('p',{},_('The routing mode, custom rules and the routing policy are on the "Routing" page.'))
-  ].concat(discord,qos,[
+  ].concat(discord,qos,speedTest,[
    E('h3',{},_('AWG resilience')),
    E('p',{},_('Two independent providers: Cloudflare and Google. The HTTPS/DNS request time covers the whole request; it is not ICMP and no proof of intentional throttling. The threshold applies to each provider. A single error or a failure of one provider does not switch AWG.')),
    E('p',{},_('The minimum rounds are at most window/5 + 1. Recovery thresholds and their multiplier must be below the slowdown thresholds. The effective threshold is the maximum of the given time and baseline time × multiplier; while there is no baseline, the given time is used. Learning happens only below the recovery thresholds. Returning needs both providers and both protocols without a pause longer than the set limit (30 s by default). Turning the detector off keeps three complete failures, a missing interface and the return qualification.')),

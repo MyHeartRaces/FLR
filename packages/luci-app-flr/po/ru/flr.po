@@ -2289,3 +2289,45 @@ msgstr "Укажите хотя бы один IPv4-адрес устройств
 #: htdocs/luci-static/resources/view/flr/settings.js
 msgid "Save Discord media"
 msgstr "Сохранить настройки Discord"
+
+msgid "Daily speed test"
+msgstr "Ежедневная проверка скорости"
+
+msgid "Between 06:00 and 07:00 router time, download up to 4 MiB per testable connection. Results appear in Proxy → Connections."
+msgstr "С 06:00 до 07:00 по времени роутера загружается до 4 МиБ на каждое доступное для проверки подключение. Результаты отображаются в разделе «Прокси → Подключения»."
+
+msgid "Enable daily speed test"
+msgstr "Включить ежедневную проверку скорости"
+
+msgid "Save daily speed test"
+msgstr "Сохранить ежедневную проверку скорости"
+
+msgid "Connection disabled"
+msgstr "Подключение отключено"
+
+msgid "VPN inactive"
+msgstr "VPN неактивен"
+
+msgid "A component is missing"
+msgstr "Отсутствует компонент"
+
+msgid "Manual test in progress"
+msgstr "Идёт ручная проверка"
+
+msgid "No separate test path"
+msgstr "Нет отдельного канала для проверки"
+
+msgid "Connection changed during the test"
+msgstr "Подключение изменилось во время проверки"
+
+msgid "Download did not complete"
+msgstr "Загрузка не завершилась"
+
+msgid "Daily download: %s Mbps"
+msgstr "Ежедневная проверка загрузки: %s Мбит/с"
+
+msgid "Daily download not measured: %s"
+msgstr "Скорость загрузки не измерена: %s"
+
+msgid "Unavailable"
+msgstr "Недоступно"

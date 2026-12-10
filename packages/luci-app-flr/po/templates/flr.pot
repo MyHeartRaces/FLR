@@ -2283,3 +2283,45 @@ msgstr ""
 #: htdocs/luci-static/resources/view/flr/settings.js
 msgid "Save Discord media"
 msgstr ""
+
+msgid "Daily speed test"
+msgstr ""
+
+msgid "Between 06:00 and 07:00 router time, download up to 4 MiB per testable connection. Results appear in Proxy → Connections."
+msgstr ""
+
+msgid "Enable daily speed test"
+msgstr ""
+
+msgid "Save daily speed test"
+msgstr ""
+
+msgid "Connection disabled"
+msgstr ""
+
+msgid "VPN inactive"
+msgstr ""
+
+msgid "A component is missing"
+msgstr ""
+
+msgid "Manual test in progress"
+msgstr ""
+
+msgid "No separate test path"
+msgstr ""
+
+msgid "Connection changed during the test"
+msgstr ""
+
+msgid "Download did not complete"
+msgstr ""
+
+msgid "Daily download: %s Mbps"
+msgstr ""
+
+msgid "Daily download not measured: %s"
+msgstr ""
+
+msgid "Unavailable"
+msgstr ""

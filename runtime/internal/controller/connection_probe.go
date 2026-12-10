@@ -51,6 +51,8 @@ func (c *Controller) setConnectionTest(result ConnectionTestResult) {
 // The persisted user choice is never overwritten by the temporary test. The
 // private marker records native restoration and survives a controller crash.
 func (c *Controller) testConnection(ctx context.Context, id string, expectedGeneration uint64) (ConnectionTestResult, error) {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
 	start := time.Now()
 	result := ConnectionTestResult{ID: id, Phase: "failed"}
 	c.adminMu.Lock()

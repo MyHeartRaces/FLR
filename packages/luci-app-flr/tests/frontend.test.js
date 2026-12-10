@@ -848,3 +848,21 @@ test('LuCI translates every RoscomVPN issue and note code the router emits, with
  assert.ok(Object.keys(goCodes).length>=20);
  for(const [code,text] of Object.entries(goCodes)){assert.equal(luci[code],text,code);assert.ok(RU[text],'missing Russian: '+code);}
 });
+
+test('daily speed setting sends only the opt-in flag',()=>{
+ const tree=viewModule('settings').render([{daily_speed_test:false,options:{}}]);
+ const nodes=allNodes(tree),toggle=nodes.find(n=>n.attrs && n.attrs['data-field']==='daily_speed_test');
+ assert.ok(toggle && !toggle.checked);
+ toggle.checked=true;
+ const save=nodes.find(n=>n.name===translate('Save daily speed test'));
+ assert.deepEqual(JSON.parse(JSON.stringify(save.request())),{operation:'settings',settings:{daily_speed_test:true}});
+});
+
+test('connection cards show measured throughput and skipped profiles from polling',async()=>{
+ const h=proxyHarness(false,'connections'),data=proxyFixture();
+ data.daily_speed_results={a:{at:'2026-12-10T03:00:00Z',download_mbps:42.6},w:{reason:'no-isolated-path'}};
+ h.response.data=data;
+ await h.pollers[0]();
+ assert.match(h.text(),/42[.,]6/);
+ assert.ok(h.text().includes(translate('No separate test path')));
+});

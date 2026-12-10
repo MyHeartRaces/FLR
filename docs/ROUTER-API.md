@@ -857,6 +857,29 @@ router). LuCI polls `routing-roscomvpn-status` once a second. Offline (no
 controller) the import runs within the request; the typical duration is a
 few seconds.
 
+### Daily speed test
+
+FLR Settings can enable one sequential sweep during 06:00–07:00 router local
+time. The default is off. Set `daily_speed_test` in unified v2 settings:
+
+```json
+{"operation":"settings","settings":{"daily_speed_test":true}}
+```
+
+Each testable profile gets a single HTTPS download of up to 4 MiB from
+Cloudflare, with an eight-second per-profile budget. A short download provides
+an approximate throughput sample. It has no effect on Auto ranking. Live
+carriers are reused. An eligible inactive Hysteria2 profile uses a separate
+loopback-only process. Profiles that require replacing a live carrier report
+that no separate test path is available. FLR does not start profiles that are
+disabled, or open a tunnel while VPN routing is inactive.
+
+`connection-list` returns `daily_speed_results`, keyed by saved connection ID.
+Each result contains the sampled profile revision, a UTC timestamp (`at`), and
+`download_mbps` or a `reason`. LuCI shows the latest matching result under
+**Proxy → Connections**. A durable daily checkpoint prevents a reboot from
+repeating the sweep. The router skips a day if it misses the window.
+
 ### Tunnel queueing (CAKE)
 
 `settings` reports `tunnel_qos`; a patch needs the complete object
