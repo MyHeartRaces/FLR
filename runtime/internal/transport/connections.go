@@ -38,6 +38,11 @@ type connectionState struct {
 	quarantineRetry time.Time
 	// roam is the endpoint roaming state of the native identity (roam.go).
 	roam roamState
+	// Evidence is scoped to the measured carrier pair. Keep the review
+	// timestamp across failover and evidence resets.
+	latency           autoLatencyWindow
+	lastLatencyReview time.Time
+	timedSlot         string
 	// readvance: the proxy default was chosen after a native AWG identity had
 	// been configured (a fallback), so AWG candidates ranked above it are
 	// retried (readvance.go). A proxy chosen by order alone keeps affinity.
@@ -324,6 +329,8 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 	if changed {
 		s.cursor = ""
 		s.nativeCleanupRetry = ""
+		s.latency = autoLatencyWindow{}
+		s.timedSlot = ""
 		m.anchorEvidence = anchorEvidence{}
 		// A new explicit choice is allowed to retire the previous resources. Merely
 		// changing priority metadata keeps the same intent generation and affinity.
@@ -387,6 +394,7 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 		m.state.LastProbe, m.state.ProbeConnection = nativeSample.result, s.native.ID
 		m.roamAfterProbe(nativeSample)
 	}
+	failedTimedHysteria := false
 	if s.slot != nil && slotSample.valid {
 		key := connectionKey(*s.slot)
 		state := s.health[key]
@@ -406,6 +414,7 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 				m.warmBackoff(key, now)
 				m.retireStandby("channel_failed", now)
 			} else {
+				failedTimedHysteria = s.timedSlot == key && s.active != nil && connectionKey(*s.active) == key
 				m.cool(key, now)
 				if !m.retireSlot("channel_failed") {
 					return m.state
@@ -417,6 +426,17 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 	// owner. The service shutdown or newer explicit intent performs retirement.
 	if ctx.Err() == context.Canceled {
 		return m.state
+	}
+	if failedTimedHysteria && selection.Mode == "auto" && !m.stableEgress && s.native != nil &&
+		nativeSample.valid && nativeSample.present && nativeSample.result.NotMeasured == "" && nativeSample.result.TCP && nativeSample.result.UDP {
+		key := connectionKey(*s.native)
+		state := s.health[key]
+		if state.Healthy() && !now.Before(m.retries[key].after) {
+			// The timed Hysteria path may have been promoted over a healthy
+			// AWG owner. Reuse it before the cold sweep can replace that owner.
+			m.selectObservedConnection(ctx, available[key], state, generation, previousOwner, "fallback", nativeSample)
+			return m.state
+		}
 	}
 	anchorFailed := m.anchorFailed(s.active, anchorSample)
 	if s.active != nil {
@@ -434,11 +454,18 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 				// protected flows, and the shared anchor can only be checked over
 				// the selected carrier. Keep this carrier until failure or a new
 				// explicit choice rather than testing an alternate with live flows.
+				s.latency = autoLatencyWindow{}
 				m.selectConnection(available[key], state, generation, nil)
 				return m.state
 			}
+			rankByLatency := m.useAutoLatency(selection, slotSample)
+			if candidate, sample, ok := m.fasterAutoCarrier(now, rankByLatency, c, nativeSample, slotSample); ok {
+				candidateKey := connectionKey(candidate)
+				m.selectObservedConnection(ctx, available[candidateKey], s.health[candidateKey], generation, previousOwner, "latency", sample)
+				return m.state
+			}
 			nativeRecovered := nativeSample.valid && nativeSample.result.NotMeasured == "" && m.state.AWG.Healthy()
-			if c.Family != "awg" && s.native != nil && nativeRecovered && rank[connectionKey(*s.native)] < rank[key] && !now.Before(m.retries[connectionKey(*s.native)].after) {
+			if !rankByLatency && c.Family != "awg" && s.native != nil && nativeRecovered && rank[connectionKey(*s.native)] < rank[key] && !now.Before(m.retries[connectionKey(*s.native)].after) {
 				// Atomic map publication in the controller is the only default transition.
 				// Slot ownership, process, TUN, routes and existing conntrack stay intact.
 				m.selectObservedConnection(ctx, available[connectionKey(*s.native)], m.state.AWG, generation, previousOwner, "failback", nativeSample)
@@ -446,7 +473,7 @@ func (m *Manager) StepConnections(ctx context.Context, now time.Time, registry *
 				m.selectConnection(available[key], state, generation, nil)
 				if c.Family != "awg" {
 					// Re-advance: retry the AWG candidates ranked above the proxy.
-					m.readvanceAWG(ctx, now, candidates, rank[key], nativeSample, generation)
+					m.readvanceAWG(ctx, now, candidates, rank[key], nativeSample, generation, rankByLatency)
 				}
 			}
 			return m.state

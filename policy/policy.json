@@ -3,5 +3,6 @@
   "version": 3,
   "status": "public-image-default",
   "default_class": "vpn-general",
-  "note": "Public image policy: every destination except local ones goes through the VPN. Routing lists (direct services, games, required-VPN domains) are private and installed per router under /etc/flr-runtime/policy; see policy/README.md."
+  "note": "Neutral recovery policy. All public traffic uses the VPN when the expected routing policy cannot be loaded.",
+  "stock_profiles": true
 }

@@ -62,11 +62,17 @@ type Policy struct {
 	sources       map[string]*match
 	defaultClass  Class
 	bypass        bool
+	tunnel        bool
 	customVPNOnly *match
+	stockProfiles bool
 }
 
 // Bypass reports whether LAN traffic uses native OpenWrt networking.
 func (p *Policy) Bypass() bool { return p.bypass }
+
+// IsTunnel reports whether the view uses the Tunnel routing policy. A
+// rejected Tunnel profile falls back to the full VPN view.
+func (p *Policy) IsTunnel() bool { return p.tunnel && !p.bypass }
 
 // DefaultClass is the egress for a destination without an explicit match.
 func (p *Policy) DefaultClass() Class {
@@ -84,9 +90,10 @@ func Load(dir string) (*Policy, error) {
 		return nil, e
 	}
 	var meta struct {
-		Format  string `json:"format"`
-		Version int    `json:"version"`
-		Default string `json:"default_class"`
+		Format        string `json:"format"`
+		Version       int    `json:"version"`
+		Default       string `json:"default_class"`
+		StockProfiles bool   `json:"stock_profiles"`
 	}
 	if e = json.Unmarshal(b, &meta); e != nil {
 		return nil, e
@@ -94,7 +101,7 @@ func Load(dir string) (*Policy, error) {
 	if meta.Format != "flint2-home-vpn-routing-policy" || meta.Version != 3 || meta.Default != "vpn-general" {
 		return nil, fmt.Errorf("unsupported policy contract")
 	}
-	p := &Policy{sources: make(map[string]*match)}
+	p := &Policy{sources: make(map[string]*match), stockProfiles: meta.StockProfiles}
 	for _, name := range sources {
 		b, e = os.ReadFile(filepath.Join(dir, "rulesets", name+".json"))
 		if e != nil {
@@ -255,8 +262,8 @@ func (p *Policy) CIDRs(source string) []netip.Prefix {
 	return append([]netip.Prefix(nil), m.prefixes...)
 }
 
-// ImageDir holds the policy shipped in the public image: everything goes
-// through the VPN except local destinations. OverlayDir holds an owner's
+// ImageDir holds the neutral recovery policy and stock routing profiles.
+// OverlayDir holds an owner's
 // private policy (routing lists, direct services); it lives under
 // /etc/flr-runtime, so sysupgrade keeps it, and it is never part of the image.
 const (
@@ -264,29 +271,34 @@ const (
 	OverlayDir = "/etc/flr-runtime/policy"
 )
 
-// LoadInstalled loads the private overlay when one is installed and valid,
-// otherwise the image policy. A broken overlay never stops the router: the
-// image policy (all traffic through the VPN) is used and the overlay error is
-// returned beside it for status reporting.
+// LoadInstalled loads the Full proxy overlay or stock profile for legacy
+// CLI callers. The image's neutral recovery policy handles rejected files.
 func LoadInstalled() (p *Policy, dir string, overlayErr error, err error) {
-	return loadInstalled(OverlayDir, ImageDir)
+	return LoadStockAt(OverlayDir, ImageDir, ModeSplit, false)
 }
 
 func loadInstalled(overlay, image string) (*Policy, string, error, error) {
-	var overlayErr error
+	p, overlayErr := loadOverlay(overlay)
+	if p != nil {
+		return p, overlay, nil, nil
+	}
+	p, err := Load(image)
+	return p, image, overlayErr, err
+}
+
+func loadOverlay(overlay string) (*Policy, error) {
 	if _, e := os.Stat(filepath.Join(overlay, "policy.json")); e == nil {
 		p, e := Load(overlay)
 		if e == nil {
-			return p, overlay, nil, nil
+			return p, nil
 		}
-		overlayErr = fmt.Errorf("private policy overlay ignored: %w", e)
+		return nil, fmt.Errorf("private policy overlay ignored: %w", e)
 	} else if !os.IsNotExist(e) {
-		overlayErr = fmt.Errorf("private policy overlay unreadable: %w", e)
+		return nil, fmt.Errorf("private policy overlay unreadable: %w", e)
 	} else if _, e := os.Lstat(overlay); !os.IsNotExist(e) {
-		overlayErr = fmt.Errorf("private policy overlay is missing policy.json")
+		return nil, fmt.Errorf("private policy overlay is missing policy.json")
 	}
-	p, e := Load(image)
-	return p, image, overlayErr, e
+	return nil, nil
 }
 
 // InstalledDir is the directory LoadInstalled would use, for callers that
@@ -348,6 +360,7 @@ func (p *Policy) ForMode(mode string) *Policy {
 	}
 	v := &Policy{sources: make(map[string]*match, len(p.sources))}
 	if mode == ModeTunnel {
+		v.tunnel = true
 		v.defaultClass = Direct
 	}
 	for name, m := range p.sources {
@@ -366,6 +379,7 @@ func (p *Policy) ForMode(mode string) *Policy {
 // and explicit Direct exceptions are active with an ISP default.
 func (p *Policy) ForTunnelProfile() *Policy {
 	view := *p
+	view.tunnel = true
 	view.defaultClass = Direct
 	return &view
 }

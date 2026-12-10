@@ -28,7 +28,7 @@ def main():
         receipt=output/'affinity/receipt.json'
         if not receipt.is_file() or receipt.stat().st_size>16384:
             raise ValueError('matching kernel qualification required before image')
-        gate.validate_receipt(json.loads(receipt.read_text()),os.environ.get('GITHUB_SHA'))
+        gate.validate_receipt(json.loads(receipt.read_text()),os.environ.get('GITHUB_SHA'), require_discord=True)
     output.mkdir(exist_ok=True)
     output.chmod(0o777)  # The official container runs as buildbot (UID 1000).
     stages = ["sdk", "image"] if args.stage == "all" else [args.stage]

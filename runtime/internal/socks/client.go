@@ -154,24 +154,31 @@ func (r *reader) Read(b []byte) (int, error) {
 }
 func (r *reader) remaining() int { return len(r.data) - r.pos }
 func UDPExchange(ctx context.Context, proxy, target string, payload []byte) ([]byte, error) {
+	reply, _, err := UDPExchangeWithRTT(ctx, proxy, target, payload)
+	return reply, err
+}
+
+// UDPExchangeWithRTT measures the datagram exchange after SOCKS association
+// and socket setup. It uses the original deadline and validates the reply.
+func UDPExchangeWithRTT(ctx context.Context, proxy, target string, payload []byte) ([]byte, time.Duration, error) {
 	control, bound, e := request(ctx, proxy, "0.0.0.0:0", 3)
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	defer control.Close()
 	host, port, e := net.SplitHostPort(bound)
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	if host == "0.0.0.0" || host == "::" {
 		host, _, e = net.SplitHostPort(proxy)
 		if e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 	}
 	c, e := (&net.Dialer{}).DialContext(ctx, "udp", net.JoinHostPort(host, port))
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	defer c.Close()
 	if d, ok := ctx.Deadline(); ok {
@@ -181,23 +188,25 @@ func UDPExchange(ctx context.Context, proxy, target string, payload []byte) ([]b
 	}
 	addr, e := address(target)
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	frame := append(append([]byte{0, 0, 0}, addr...), payload...)
-	if _, e = c.Write(frame); e != nil {
-		return nil, e
-	}
 	b := make([]byte, 65535)
+	start := time.Now()
+	if _, e = c.Write(frame); e != nil {
+		return nil, 0, e
+	}
 	n, e := c.Read(b)
+	rtt := time.Since(start)
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	from, result, e := DecodeUDP(b[:n])
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	if from != target {
-		return nil, fmt.Errorf("unexpected SOCKS UDP source")
+		return nil, 0, fmt.Errorf("unexpected SOCKS UDP source")
 	}
-	return result, nil
+	return result, rtt, nil
 }

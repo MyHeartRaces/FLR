@@ -23,7 +23,7 @@ EXPECTED = {
     '.connection-new-registry.json', '.connection-new-settings.json',
     'migration-v2.json', '.registry-v2.json', '.settings-v2.json',
     'engine-update.json', 'engines.lock.json',
-    'policy/policy.json', 'policy/rulesets/local-domains.json',
+    'policy.source', 'policy/policy.json', 'policy/rulesets/local-domains.json',
     'policy/rulesets/local-ips.json', 'policy/rulesets/vpn-required.json',
     'policy/rulesets/direct-essential.json', 'policy/rulesets/game-platforms.json',
     'policy/rulesets/vpn-services.json', 'policy/rulesets/roscom-direct-domains.json',

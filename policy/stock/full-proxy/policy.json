@@ -1,0 +1,9 @@
+{
+  "format": "flint2-home-vpn-routing-policy",
+  "version": 3,
+  "status": "public-stock-profile",
+  "default_class": "vpn-general",
+  "profile": "full-proxy",
+  "rules_revision": "2026-12-10",
+  "note": "Direct exceptions for essential Russian services. Other public traffic uses the VPN."
+}

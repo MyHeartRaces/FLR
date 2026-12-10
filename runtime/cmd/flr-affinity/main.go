@@ -9,6 +9,7 @@ import (
 
 	"github.com/MyHeartRaces/FLR/runtime/internal/contract"
 	"github.com/MyHeartRaces/FLR/runtime/internal/dataplane"
+	"github.com/MyHeartRaces/FLR/runtime/internal/lan"
 	"github.com/MyHeartRaces/FLR/runtime/internal/policy"
 )
 
@@ -59,10 +60,18 @@ func run(dir string) error {
 	}
 	configured := p.WithCustom(rules)
 	tunnel := dataplane.StaticSetsBatch(configured.ForMode(policy.ModeTunnel))
+	tunnelDiscord, err := dataplane.RoutingPolicyBatch(configured.ForMode(policy.ModeTunnel), dataplane.Options{
+		LAN: "br-lan", WAN: "eth1", Net: lan.Legacy(), Selection: proxy,
+		Profiles:            map[string]contract.Class{"192.168.8.2": contract.General},
+		DiscordMediaClients: []string{"192.168.8.3"},
+	})
+	if err != nil {
+		return err
+	}
 	direct := dataplane.StaticSetsBatch(configured.ForMode(policy.ModeDirect))
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"initial": b.Nft, "recovered": recovered, "failed": failed, "tunnel": tunnel, "direct": direct, "down": down,
-		"routes": b.Routes, "rules": b.Rules,
+		"routes": b.Routes, "rules": b.Rules, "tunnel_discord": tunnelDiscord,
 		"anchor": map[string]any{"nft": anchor.Nft, "routes": anchor.Routes, "rules": anchor.Rules},
 	})
 }

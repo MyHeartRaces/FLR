@@ -2243,3 +2243,43 @@ msgstr ""
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:23
 msgid "Traffic uses the ISP by default. Protected destinations, game platforms, VPN services and custom VPN rules use the VPN. Custom Direct rules are inactive."
 msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Discord voice and Go Live"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Route detected Discord UDP media through the VPN in Tunnel mode. Device routes and explicit routing rules take priority."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Discord media scope"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Whole LAN"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Selected devices"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Disabled"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Device IPv4 addresses"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Separate addresses with commas or spaces"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Enter at least one device IPv4 address."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Save Discord media"
+msgstr ""

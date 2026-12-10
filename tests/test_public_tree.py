@@ -52,6 +52,23 @@ class PublicTreeTest(unittest.TestCase):
         self.assertTrue(self.scan_text("files/etc/flr-runtime/custom-rules.json", "{}"))
         self.assertTrue(self.scan_text("keys/router.key", "x"))
 
+    def test_only_approved_public_ranges_in_stock_telegram_file(self):
+        path = "policy/stock/tunnel/rulesets/vpn-services.json"
+        official = '{"version":3,"rules":[{"ip_cidr":["149.154.160.0/20"]}]}'
+        self.assertEqual(self.scan_text(path, official), [])
+        self.assertTrue(self.scan_text(path, official.replace("/20", "/16")))
+        self.assertTrue(self.scan_text(path, official.replace("149.154.160.0", "8.34.12.0")))
+        self.assertTrue(self.scan_text("policy/stock/full-proxy/rulesets/vpn-services.json", official))
+
+    def test_stock_policy_still_scans_for_private_needles(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / ".private-needles").write_text("149.154.160.0\n")
+            path = root / "policy/stock/tunnel/rulesets/vpn-services.json"
+            path.parent.mkdir(parents=True)
+            path.write_text('{"version":3,"rules":[{"ip_cidr":["149.154.160.0/20"]}]}')
+            self.assertIn(f"{path.relative_to(root)}: live deployment identifier", check.scan(root))
+
 
 if __name__ == "__main__":
     unittest.main()

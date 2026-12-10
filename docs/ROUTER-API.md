@@ -87,11 +87,14 @@ slot is retired.
 }
 ```
 
-Optional stored fields: `primary_group:string`, `family_order:string[]` and
-`options.profiles:{IPv4:class}`. `SettingsPatch` accepts only
+Optional stored fields include `primary_group:string`, `family_order:string[]`,
+`options.profiles:{IPv4:class}`, `options.discord_media_lan:bool` and
+`options.discord_media_clients:string[]`.
+`SettingsPatch` accepts
 `profile_selection`, `primary_group` (the same 80-byte UTF-8 group contract as profiles),
 `family_order` (unique subset of `reality,vless,ss2022,naive,wgws`) and
-`enabled:false`, complete `direct_proxy`, and complete `health_policy` (below). Enabling through a patch is rejected: use explicit
+`enabled:false`, complete `direct_proxy`, complete `health_policy` and
+`discord_media_lan` and `discord_media_clients` (see [Discord voice and Go Live in Tunnel](#discord-voice-and-go-live-in-tunnel)). Enabling through a patch is rejected: use explicit
 `primary-awg activate`. Selection IDs must exist and be enabled. Validation or
 persistence rejection preserves prior settings and causes no native effects.
 Existing versionless settings migrate to v1,
@@ -486,12 +489,24 @@ round; only a never-used standby gets the slow cadence.
 
 With the warm standby running, a failure of AWG main moves new connections to
 the standby (make-before-break). After such a fallback the controller keeps
-probing the AWG connections ranked above the proxy, main before spare, and
-moves new connections back to the first one that passes a clean TCP and UDP
-sample ("re-advance", recorded as `failback`). A configured AWG that is
-healthy, recovering or not yet measured this round is never displaced; at
-most one switch-in per round, with the usual 30 s to 5 min cool-down. The
-reserve and every flow on it keep running.
+probing the AWG connections ranked above the proxy, main before spare. It
+keeps the configured AWG while that path is healthy, recovering or still
+waiting for a measurement. It tries at most one replacement per round, with
+the usual 30 s to 5 min cool-down. The reserve and every flow on it keep running.
+
+When Auto has a live AWG path and a running Hysteria2 path with per-target
+timings, it compares their UDP round-trip times to the same two destinations.
+A comparison requires both paths to pass HTTPS and UDP to both destinations.
+The alternative must be at least 5 ms and 10% faster in five of the last six
+paired samples, including the newest. Samples count at most once per 5 seconds.
+Auto evaluates the first complete window when it is ready, then reconsiders at
+most once per hour. This uses existing probes and adds no probe traffic. UDP
+timing starts at the DNS datagram exchange and excludes SOCKS setup. Auto moves
+new connections to the faster healthy carrier
+while the previous carrier keeps its existing sessions. A failed carrier
+still triggers immediate failover. Configured order guides cold admission.
+Probes that report only aggregate success retain the prior recovery behavior.
+Manual selection and stable egress keep their existing behavior.
 
 ### Games never on TCP lanes
 
@@ -580,6 +595,35 @@ DNS stays blocked until the controller can finish a retry or restore the
 previous resolver. Established traffic keeps its previous connection path while
 it remains available. OpenWrt's current WAN, LAN and IPv6 configuration
 determines which native paths Direct can use.
+
+#### Discord voice and Go Live in Tunnel
+
+Fresh settings enable whole-LAN Discord media learning in Tunnel. Upgrades keep
+the saved scope. Under **FLR → Settings → Discord voice and Go Live**, choose
+Whole LAN, Selected devices, or Disabled. FLR follows the main IPv4 LAN subnet
+when using Whole LAN.
+
+```json
+{"operation":"settings","settings":{"discord_media_lan":true}}
+```
+
+When `discord_media_lan` is false, `discord_media_clients` can opt in up to 64
+LAN devices by distinct private IPv4 address. Use a reserved IPv4 address
+for each selected device. The API reports both saved settings under `options`.
+
+In Tunnel, FLR recognizes outgoing Discord UDP IP Discovery requests and
+routes them through General VPN egress. It remembers the client's IPv4 address,
+the destination IPv4 address and the destination UDP port for ten minutes.
+New UDP connections from that client to the same endpoint can reuse the entry.
+Explicit routing rules and device profiles take precedence. DNS answers that
+simply use Tunnel's ISP default do not prevent discovery. Established
+connections keep their path. The packet format is a heuristic and covers
+clients that use this Discord discovery protocol. [Discord voice protocol](https://docs.discord.com/developers/topics/voice-connections#ip-discovery)
+
+Set `discord_media_lan` to false and `discord_media_clients` to an empty
+array to disable learning. When returning to 0.9, restore the matched
+pre-upgrade settings and routing backup. The 0.9 settings reader rejects
+the Discord fields when they are present.
 
 Older saved `full`, `full_domestic` and `proxy` values keep their existing
 semantics until the operator selects a current mode.

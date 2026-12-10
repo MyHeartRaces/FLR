@@ -153,7 +153,7 @@ func (h *History) AddAttempt(v Attempt, wan WANResult) {
 	record.Started, record.Finished = time.Time{}, time.Time{}
 	record.Candidate, record.Previous = h.opaqueIdentity(v.Candidate), h.opaqueIdentity(v.Previous)
 	record.Family = enum(v.Family, "awg", "hy2", "reality", "vless", "ss2022", "wgws")
-	record.Reason = enum(v.Reason, "sweep", "failback", "fallback", "warm_reserve", "manual_test")
+	record.Reason = enum(v.Reason, "sweep", "failback", "fallback", "warm_reserve", "manual_test", "latency")
 	record.Reserve = enum(v.Reserve, "none", "warm", "retained", "active")
 	record.Handshake = enum(v.Handshake, "none", "fresh", "stale", "unknown", "unavailable", "not_run")
 	record.HandshakeAge = enum(v.HandshakeAge, "", "under_30s", "under_3m", "over_3m")

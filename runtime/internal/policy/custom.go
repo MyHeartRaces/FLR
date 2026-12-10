@@ -437,7 +437,7 @@ func (p *Policy) WithCustom(r *CustomRules) *Policy {
 	if p.bypass {
 		return p
 	}
-	v := &Policy{sources: make(map[string]*match, len(p.sources)+2), defaultClass: p.defaultClass}
+	v := &Policy{sources: make(map[string]*match, len(p.sources)+2), defaultClass: p.defaultClass, tunnel: p.tunnel}
 	for name, m := range p.sources {
 		v.sources[name] = m
 	}

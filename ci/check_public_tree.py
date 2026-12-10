@@ -66,6 +66,17 @@ ALLOWED_EMAIL_DOMAINS = ("example.com", "example.net", "example.org", "users.nor
                          "danrl.com", "amnezia.org", "mein.io", "zx2c4.com")
 IPV4 = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])")
 HOME_PATH = re.compile(r"/(?:Users|home)/(?!runner(?:/|$)|build(?:/|$)|user(?:/|$)|example(?:/|$))[A-Za-z0-9._-]+/")
+DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+STOCK_SERVICE_RULESET = "policy/stock/tunnel/rulesets/vpn-services.json"
+STOCK_SERVICE_NETWORKS = frozenset({
+    # Apple APNs address ranges, https://support.apple.com/en-us/102266.
+    "17.57.144.0/22", "17.188.20.0/23", "17.188.128.0/18", "17.249.0.0/16", "17.252.0.0/16",
+    # Telegram IPv4 ranges, https://core.telegram.org/resources/cidr.txt.
+    "91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22",
+    "91.108.16.0/22", "91.108.20.0/22", "91.108.56.0/22", "149.154.160.0/20", "185.76.151.0/24",
+})
+STOCK_DOMAIN_LIMIT = 192
 
 PRIVATE_NAMES = {".env", "custom-rules.json", "dnsfilter", "connections.json", "settings.json", "sysupgrade.conf"}
 PRIVATE_SUFFIXES = {".key", ".pem", ".p12", ".pfx", ".ovpn", ".mobileconfig"}
@@ -97,13 +108,77 @@ def allowed_ip(value: str) -> bool:
     return a.is_private or a.is_loopback or a.is_unspecified or a.is_link_local or a.is_reserved or a.is_multicast
 
 
+def ruleset_values(text: str, matchers: set[str]) -> list[str]:
+    data = json.loads(text)
+    if not isinstance(data, dict) or data.get("version") != 3 or not isinstance(data.get("rules"), list):
+        raise ValueError("invalid version 3 ruleset")
+    values = []
+    for rule in data["rules"]:
+        if not isinstance(rule, dict) or rule.keys() - matchers:
+            raise ValueError("unsupported ruleset matcher")
+        for entries in rule.values():
+            if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+                raise ValueError("invalid ruleset entries")
+            values.extend(entries)
+    return values
+
+
+def stock_service_ips(text: str) -> set[str]:
+    networks = set(ruleset_values(text, {"ip_cidr"}))
+    if networks - STOCK_SERVICE_NETWORKS:
+        raise ValueError("address outside published Telegram and APNs ranges")
+    return {cidr.split("/", 1)[0] for cidr in networks}
+
+
+def check_stock(root: Path) -> list[str]:
+    findings = []
+    base = root / "policy"
+    local_names = {"local-domains", "local-ips"}
+    for profile, domain_list in (("full-proxy", "direct-essential"), ("tunnel", "vpn-required")):
+        directory = base / "stock" / profile
+        meta = directory / "policy.json"
+        try:
+            data = json.loads(meta.read_text())
+            if data.get("status") != "public-stock-profile" or data.get("profile") != profile:
+                raise ValueError("wrong stock metadata")
+        except (OSError, ValueError, AttributeError):
+            findings.append(f"{meta.relative_to(root)}: invalid stock profile metadata")
+        for neutral in sorted((base / "rulesets").glob("*.json")):
+            path = directory / "rulesets" / neutral.name
+            rel = path.relative_to(root).as_posix()
+            try:
+                if neutral.stem in local_names:
+                    if path.read_bytes() != neutral.read_bytes():
+                        raise ValueError("local rules must match the recovery policy")
+                elif rel == STOCK_SERVICE_RULESET:
+                    if not stock_service_ips(path.read_text()):
+                        raise ValueError("stock service ranges are missing")
+                elif neutral.stem == domain_list:
+                    domains = ruleset_values(path.read_text(), {"domain", "domain_suffix"})
+                    if not 0 < len(domains) <= STOCK_DOMAIN_LIMIT or len(domains) != len(set(domains)):
+                        raise ValueError("empty, duplicate, or oversized stock domain policy")
+                    for domain in domains:
+                        if len(domain) > 253 or "." not in domain or not all(
+                            DOMAIN_LABEL.fullmatch(label) for label in domain.split(".")
+                        ):
+                            raise ValueError("stock entry must be a complete domain name")
+                else:
+                    ruleset_values(path.read_text(), set())
+            except (OSError, ValueError) as err:
+                findings.append(f"{rel}: invalid stock ruleset ({err})")
+    return findings
+
+
 def check_policy(root: Path) -> list[str]:
-    """The image policy stays the neutral public default."""
+    """Keep the recovery policy neutral and validate the designated stock profiles."""
     findings = []
     pj = root / "policy" / "policy.json"
     if pj.is_file():
         try:
-            status = json.loads(pj.read_text()).get("status")
+            meta = json.loads(pj.read_text())
+            status = meta.get("status")
+            if meta.get("stock_profiles") is True:
+                findings.extend(check_stock(root))
         except (ValueError, AttributeError):
             status = None
         if status != "public-image-default":
@@ -179,8 +254,14 @@ def scan(root: Path, staged: bool = False) -> list[str]:
                 break
         # Tests may use any synthetic address; shipped code and docs may not.
         is_test = rel.startswith("tests/") or "/testdata/" in rel or "/tests/" in rel or rel.endswith("_test.go") or rel.endswith(".test.js")
+        stock_ips = set()
+        if rel == STOCK_SERVICE_RULESET:
+            try:
+                stock_ips = stock_service_ips(text)
+            except ValueError as err:
+                findings.append(f"{rel}: invalid stock service ranges ({err})")
         for v in ([] if is_test else IPV4.findall(text)):
-            if not allowed_ip(v):
+            if not allowed_ip(v) and v not in stock_ips:
                 findings.append(f"{rel}: public IPv4 address {v} (use 192.0.2.0/24, 198.51.100.0/24 or 203.0.113.0/24)")
                 break
     if not staged:

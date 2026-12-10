@@ -14,15 +14,17 @@ import (
 )
 
 type Options struct {
-	LAN         string                    `json:"lan"`
-	WAN         string                    `json:"wan"`
-	TestClient  string                    `json:"test_client,omitempty"`
-	Selection   contract.Selection        `json:"selection"`
-	ManualGames bool                      `json:"manual_games"`
-	Profiles    map[string]contract.Class `json:"profiles,omitempty"`
-	Replace     bool                      `json:"-"`
-	DNSPort     string                    `json:"-"`
-	Continuity  bool                      `json:"-"`
+	LAN                 string                    `json:"lan"`
+	WAN                 string                    `json:"wan"`
+	TestClient          string                    `json:"test_client,omitempty"`
+	Selection           contract.Selection        `json:"selection"`
+	ManualGames         bool                      `json:"manual_games"`
+	Profiles            map[string]contract.Class `json:"profiles,omitempty"`
+	DiscordMediaLAN     *bool                     `json:"discord_media_lan,omitempty"`
+	DiscordMediaClients []string                  `json:"discord_media_clients,omitzero"`
+	Replace             bool                      `json:"-"`
+	DNSPort             string                    `json:"-"`
+	Continuity          bool                      `json:"-"`
 	// Net is the router's LAN. It is never persisted: when unset it is read
 	// from the LAN interface (see lan.Resolve) each time it is needed.
 	Net lan.LAN `json:"-"`
@@ -165,7 +167,7 @@ func ValidateOptions(o Options) error {
 			return fmt.Errorf("invalid device profile")
 		}
 	}
-	return nil
+	return validateDiscordMediaClients(o.DiscordMediaClients)
 }
 
 func Build(p *policy.Policy, o Options) (Batch, error) {
@@ -205,6 +207,7 @@ func Build(p *policy.Policy, o Options) (Batch, error) {
 	// matched before every list-derived set below.
 	staticSet("custom_vpn4", policy.CustomVPNSource)
 	staticSet("custom_direct4", policy.CustomDirectSource)
+	s.WriteString(discordMediaSets(discordMediaClients(p, o, router)))
 	s.WriteString(" set profile_pending4 { type ipv4_addr; }\n")
 	for _, class := range []contract.Class{contract.Direct, contract.General, contract.Games} {
 		var ips []string
@@ -277,8 +280,9 @@ func Build(p *policy.Policy, o Options) (Batch, error) {
 	s.WriteString("  ip daddr @broad_direct4 ")
 	assign(contract.Direct)
 	s.WriteString("  goto routing_default\n }\n chain routing_default {\n  ")
-	assign(p.DefaultClass())
+	s.WriteString(routingFallbackRule(p))
 	s.WriteString(" }\n")
+	s.WriteString(discordMediaChains())
 	s.WriteString(" chain selected {\n  ct mark & 0x0f000000 vmap @egress\n  jump restore\n }\n")
 	s.WriteString(" chain route_direct {\n  meta mark & 0x80000000 != 0 return\n  ct mark & 0xff800000 != 0 goto restore\n  ct mark set (ct mark & 0x007fffff) | " + directAffinityMark + "\n }\n")
 	route, guard := routingModeRules(p)
@@ -413,7 +417,7 @@ func StaticSetsBatch(p *policy.Policy) string {
 		}
 	}
 	s.WriteString("flush chain inet flr routing_default\nadd rule inet flr routing_default ")
-	s.WriteString(classificationRule(p.DefaultClass()))
+	s.WriteString(routingFallbackRule(p))
 	route, guard := routingModeRules(p)
 	fmt.Fprintf(&s, "flush chain inet flr routing_mode\nadd rule inet flr routing_mode %s\nflush chain inet flr routing_guards\n", route)
 	if guard != "" {
@@ -433,8 +437,9 @@ func RoutingPolicyBatch(p *policy.Policy, o Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, profiles := activeProfileOptions(o)
-	batch := StaticSetsBatch(p) + profilesBatch(profiles) + "flush chain inet flr dns\n"
+	router, profiles := activeProfileOptions(o)
+	batch := StaticSetsBatch(p) + profilesBatch(profiles) +
+		discordMediaClientsBatch(discordMediaClients(p, o, router)) + "flush chain inet flr dns\n"
 	if rule != "" {
 		batch += "add rule inet flr dns " + rule + "\n"
 	}

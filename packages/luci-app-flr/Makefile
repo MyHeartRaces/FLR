@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 LUCI_TITLE:=FLR routing and direct proxy
 LUCI_DEPENDS:=+luci-base +rpcd +flr-runtime
 LUCI_PKGARCH:=all
-PKG_VERSION:=0.9
+PKG_VERSION:=1.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 include $(TOPDIR)/feeds/luci/luci.mk

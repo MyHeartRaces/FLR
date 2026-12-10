@@ -1,8 +1,36 @@
 # Routing policy
 
-The image ships a neutral policy. Local destinations (LAN, private ranges
-and `.lan`/`.local` names) stay local. Unlisted public traffic uses the VPN
-in **Full proxy** and the ISP in **Tunnel**. Owner rules live on the router.
+FLR 1.0 ships separate stock profiles. Local destinations stay local in both.
+
+- **Tunnel** sends unlisted traffic to the ISP. It routes selected service
+  domains and documented restricted services through the VPN, including
+  Discord, Telegram, Instagram, X, YouTube, Apple, ChatGPT, and Path of Exile
+  and World of Warcraft web, account, patch, and community tools.
+- **Full proxy** sends unlisted traffic through the VPN. A narrow set of
+  Russian government, postal, bank, and payment service domains uses the ISP.
+
+These are reviewed snapshots. Domain rules use FLR DNS, and the stock lists
+avoid blanket routing for shared CDNs and Russian IPv4 networks. Essential
+Apple push and native Telegram IPv4 ranges are also included. The neutral
+image policy remains available for fail-closed recovery.
+
+## Sources
+
+The stock profiles use the routing roles described by the RoscomVPN Happ
+[Default](https://raw.githubusercontent.com/hydraponique/roscomvpn-routing/a6118d282c30ac1b9fcc03b04f51d1b951701341/HAPP/DEFAULT.JSON)
+and [Whitelist](https://raw.githubusercontent.com/hydraponique/roscomvpn-routing/a6118d282c30ac1b9fcc03b04f51d1b951701341/HAPP/WHITELIST.JSON)
+profiles. Those full profiles remain available through the importer.
+
+- [Re:filter snapshot](https://github.com/1andrevich/Re-filter-lists/tree/b58e0732d19807b8341a4aa6c3ac48f1b14b5735)
+  provides a reviewed subset of restricted domains. [MIT license](stock/LICENSE.refilter.txt)
+- [Telegram IPv4 ranges](https://core.telegram.org/resources/cidr.txt),
+  [Apple network requirements](https://support.apple.com/en-us/101555),
+  [Discord voice protocol](https://docs.discord.com/developers/topics/voice-connections),
+  and [OpenAI network recommendations](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps)
+  inform service coverage.
+- [PoE community tools](https://www.poewiki.net/wiki/List_of_Path_of_Exile_community_websites)
+  inform the PoE stock lists. Game traffic that bypasses these domain matches
+  follows the configured routing profile.
 
 ## Private overlay
 
@@ -24,10 +52,10 @@ rulesets/roscom-direct-ips.json      broad direct CIDRs
 Each ruleset is `{"version":3,"rules":[{"domain":[…],"domain_suffix":[…],
 "domain_keyword":[…],"domain_regex":[…],"ip_cidr":[…]}]}`.
 
-The controller reports a rejected overlay and uses the image policy for that
-profile. Tunnel defaults to the VPN if it loses an expected overlay or if its
-custom rules file is missing or rejected. A completed reset records the
-intentional use of the image policy and restores the ISP default. The two
+The controller reports a rejected or unexpectedly missing overlay and uses the
+neutral recovery policy. Tunnel defaults to the VPN when the expected policy
+or custom rules file is missing or rejected. A completed reset records the
+intentional use of the chosen stock profile. The two
 profiles, their backups, and that selection are kept across sysupgrade.
 After a restore is interrupted, startup recovers the parked overlay and keeps
 the VPN fallback until an administrator restores, resets, or imports a policy.

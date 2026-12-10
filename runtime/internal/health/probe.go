@@ -53,6 +53,7 @@ var probeProviders = [2]probeTarget{
 }
 
 type targetProbe func(context.Context, probeTarget) (bool, int64)
+type udpTargetProbe func(context.Context, probeTarget) (bool, int64, time.Duration)
 
 func probeHTTPClient(t *http.Transport) *http.Client {
 	return &http.Client{Transport: t, Timeout: RoundDeadline, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return fmt.Errorf("probe redirect") }}
@@ -104,42 +105,51 @@ func probeRoute(ctx context.Context, channel contract.Channel, probeUDP bool, wa
 			valid = json.Unmarshal(body, &answer) == nil && answer.Status != nil && *answer.Status == 0 && len(answer.Answer) > 0
 		}
 		return valid, elapsedMS(start)
-	}, func(ctx context.Context, target probeTarget) (bool, int64) {
+	}, func(ctx context.Context, target probeTarget) (bool, int64, time.Duration) {
 		start := time.Now()
 		q := new(mdns.Msg)
 		q.SetQuestion("example.com.", mdns.TypeA)
 		var r *mdns.Msg
 		var e error
+		var rtt time.Duration
 		if wan != "" {
-			r, e = dnsbroker.Plain(ctx, q, target.udpAddress, contract.OuterMark|contract.ClassMark(contract.Direct)|contract.ProbeMark, wan)
+			r, rtt, e = dnsbroker.PlainWithRTT(ctx, q, target.udpAddress, contract.OuterMark|contract.ClassMark(contract.Direct)|contract.ProbeMark, wan)
 		} else if channel == contract.AWG {
-			r, e = dnsbroker.Plain(ctx, q, target.udpAddress, contract.ChannelMark(channel)|contract.ProbeMark, Device(channel))
+			r, rtt, e = dnsbroker.PlainWithRTT(ctx, q, target.udpAddress, contract.ChannelMark(channel)|contract.ProbeMark, Device(channel))
 		} else {
 			if Proxy(channel) == "" {
-				return false, 0
+				return false, 0, 0
 			}
 			wire, err := q.Pack()
 			if err != nil {
-				return false, 0
+				return false, 0, 0
 			}
-			b, err := socks.UDPExchange(ctx, Proxy(channel), target.udpAddress, wire)
+			b, duration, err := socks.UDPExchangeWithRTT(ctx, Proxy(channel), target.udpAddress, wire)
 			if err != nil {
-				return false, 0
+				return false, 0, 0
 			}
 			r = new(mdns.Msg)
 			e = r.Unpack(b)
+			rtt = duration
 		}
 		valid := e == nil && r != nil && r.Response && r.Id == q.Id && r.Rcode == mdns.RcodeSuccess && len(r.Answer) > 0
-		return valid, elapsedMS(start)
+		if !valid || r.Truncated || len(r.Question) != 1 || r.Question[0] != q.Question[0] {
+			rtt = 0
+		}
+		return valid, elapsedMS(start), rtt
 	})
 }
 func elapsedMS(start time.Time) int64 {
-	return int64((time.Since(start) + time.Millisecond - 1) / time.Millisecond)
+	return durationMS(time.Since(start))
+}
+
+func durationMS(d time.Duration) int64 {
+	return int64((d + time.Millisecond - 1) / time.Millisecond)
 }
 
 // At most four workers share one deadline. Successful request elapsed time is
 // distinct from aggregate round duration (which may include a target timeout).
-func probeTargets(ctx context.Context, probeUDP bool, tcp, udp targetProbe) Result {
+func probeTargets(ctx context.Context, probeUDP bool, tcp targetProbe, udp udpTargetProbe) Result {
 	ctx, cancel := context.WithTimeout(ctx, RoundDeadline)
 	defer cancel()
 	start := time.Now()
@@ -162,11 +172,12 @@ func probeTargets(ctx context.Context, probeUDP bool, tcp, udp targetProbe) Resu
 			go func(i int, t probeTarget) {
 				defer wg.Done()
 				start := time.Now()
-				ok, ms := udp(ctx, t)
+				ok, ms, rtt := udp(ctx, t)
 				result.Targets[i].UDP = ok
 				result.Targets[i].UDPObservation = observeProbe(ctx, start, ok, ms)
 				if ok {
 					result.Targets[i].UDPDurationMS = ms
+					result.Targets[i].UDPRTTMS = durationMS(rtt)
 				}
 			}(i, target)
 		}

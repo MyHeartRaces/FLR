@@ -2249,3 +2249,43 @@ msgstr "Этот профиль выбран."
 #: htdocs/luci-static/resources/view/flr/routing/overview.js:23
 msgid "Traffic uses the ISP by default. Protected destinations, game platforms, VPN services and custom VPN rules use the VPN. Custom Direct rules are inactive."
 msgstr "Трафик по умолчанию идёт через провайдера. Через VPN идут защищённые назначения, игровые платформы, VPN-сервисы и назначения из собственных правил VPN. Собственные правила прямой маршрутизации отключены."
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Discord voice and Go Live"
+msgstr "Голос и Go Live в Discord"
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Route detected Discord UDP media through the VPN in Tunnel mode. Device routes and explicit routing rules take priority."
+msgstr "В режиме «Туннель» распознанный голосовой и видеотрафик Discord по UDP идёт через VPN. Маршруты устройств и явные правила маршрутизации имеют приоритет."
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Discord media scope"
+msgstr "Устройства для голоса и Go Live"
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Whole LAN"
+msgstr "Вся локальная сеть"
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Selected devices"
+msgstr "Выбранные устройства"
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Disabled"
+msgstr "Отключено"
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Device IPv4 addresses"
+msgstr "IPv4-адреса устройств"
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Separate addresses with commas or spaces"
+msgstr "Разделяйте адреса запятыми или пробелами"
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Enter at least one device IPv4 address."
+msgstr "Укажите хотя бы один IPv4-адрес устройства."
+
+#: htdocs/luci-static/resources/view/flr/settings.js
+msgid "Save Discord media"
+msgstr "Сохранить настройки Discord"

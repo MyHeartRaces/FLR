@@ -157,3 +157,21 @@ func TestNativeMatchTypes(t *testing.T) {
 		t.Fatal("required CIDR did not select VPN")
 	}
 }
+
+func TestTunnelViewIsExplicit(t *testing.T) {
+	base, err := Load("testdata/split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{ModeSplit, ModeDirect, ModeProxy, ModeFullDomestic, ModeFull, ModeTunnel} {
+		if got := base.ForMode(mode).IsTunnel(); got != (mode == ModeTunnel) {
+			t.Errorf("mode %q has Tunnel view = %t", mode, got)
+		}
+	}
+	if !base.ForTunnelProfile().WithCustom(nil).IsTunnel() {
+		t.Fatal("an independently managed Tunnel profile lost its mode after applying custom rules")
+	}
+	if (&Policy{defaultClass: Direct}).IsTunnel() {
+		t.Fatal("having a Direct fallback alone must not enable Tunnel features")
+	}
+}

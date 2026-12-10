@@ -20,6 +20,7 @@ import uuid
 
 UNMATCHED = '198.51.100.41'
 EXPLICIT_VPN = '198.51.100.42'
+DISCORD_TARGET = '198.51.100.43'
 LAN_TARGET = '192.168.8.1'
 ANCHOR_CLIENT = '192.168.8.4'
 ANCHOR_SOURCE = '172.16.12.1'
@@ -92,7 +93,24 @@ with socket.socket(socket.AF_INET,kind) as s:
  raise RuntimeError('blocked connection reached an endpoint')
 '''
 
-def validate_receipt(record, source):
+DISCORD_PACKET = r'''
+import socket, sys
+
+source, target, port, kind = sys.argv[1:]
+payload = bytes.fromhex('00010046') + bytes(70) if kind == 'discovery' else b'ordinary udp'
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind((source, int(port)))
+    sock.settimeout(3)
+    sock.connect((target, 9090))
+    sock.send(payload)
+    reply = sock.recv(256)
+if reply[1:] != payload:
+    raise ValueError('Discord fixture echo payload mismatch')
+print(reply[:1].decode())
+'''
+
+
+def validate_receipt(record, source, require_discord=False):
     required_true=['qualified','tcp_udp_old_proxy_survived','new_flows_awg','ready_proxy_reused','proxy_process_link_routes_unchanged']
     required_true+=['direct_default_with_vpn_down','explicit_vpn_blocked_with_vpn_down','lan_reachable_with_vpn_down','tcp_udp_old_proxy_survived_mode_change','direct_ignores_vpn_and_device_rules']
     required_true+=['shared_dns_binding_timeouts_protect_tcp_udp','anchored_tcp_udp_survived_carrier_retirement']
@@ -101,6 +119,8 @@ def validate_receipt(record, source):
         raise ValueError('kernel receipt source differs from final build')
     if any(record.get(k) is not True for k in required_true) or any(record.get(k) is not False for k in required_false):
         raise ValueError('kernel qualification missing or false claim')
+    if require_discord and record.get('discord_media_routing_verified') is not True:
+        raise ValueError('Discord media routing kernel qualification required')
     hashes = ['production_nft_sha256', 'production_anchor_nft_sha256']
     if any(not isinstance(record.get(key), str) or not re.fullmatch(r'[a-f0-9]{64}', record[key]) for key in hashes) or not isinstance(record.get('kernel'),str) or not 1<=len(record['kernel'])<=128:
         raise ValueError('kernel receipt provenance missing')
@@ -196,7 +216,7 @@ def qualify(renderer, policy, output):
             fixture = Path(directory) / 'policy'
             copy_fixture_policy(policy, fixture)
             rendered = json.loads(run(renderer, fixture))
-        if set(rendered) != {'initial', 'recovered', 'failed', 'tunnel', 'direct', 'down', 'routes', 'rules', 'anchor'} or set(rendered['anchor']) != {'nft', 'routes', 'rules'}:
+        if set(rendered) != {'initial', 'recovered', 'failed', 'tunnel', 'tunnel_discord', 'direct', 'down', 'routes', 'rules', 'anchor'} or set(rendered['anchor']) != {'nft', 'routes', 'rules'}:
             raise ValueError('production renderer receipt rejected')
         for key in names:
             run('ip', 'netns', 'add', names[key]); created.append(names[key])
@@ -218,7 +238,8 @@ def qualify(renderer, policy, output):
         ns('c', 'ip', 'addr', 'add', '192.168.8.3/24', 'dev', 'eth0')
         ns('c', 'ip', 'addr', 'add', ANCHOR_CLIENT+'/24', 'dev', 'eth0')
         for peer in ['p', 'w']:
-            ns(peer, 'ip', 'addr', 'add', EXPLICIT_VPN+'/32', 'dev', 'lo')
+            for target in [EXPLICIT_VPN, DISCORD_TARGET]:
+                ns(peer, 'ip', 'addr', 'add', target+'/32', 'dev', 'lo')
         ns('r', 'ip', 'link', 'add', 'flr-vless', 'type', 'dummy'); ns('r', 'ip', 'link', 'set', 'flr-vless', 'up')
         ns('r', 'sysctl', '-q', '-w', 'net.ipv4.ip_forward=1')
         ns('r', 'ip', 'route', 'add', 'default', 'via', '10.99.0.2', 'dev', 'eth1')
@@ -240,7 +261,8 @@ def qualify(renderer, policy, output):
         for key, tag in [('p', 'P'), ('a', 'A'), ('w', 'W'), ('s', 'S')]:
             servers[key] = proc(key, SERVER, tag, UNMATCHED)
             if line(servers[key]) != 'ready': raise ValueError('echo server not ready')
-        for key, tag, target in [('p', 'P', EXPLICIT_VPN), ('w', 'W', EXPLICIT_VPN), ('r', 'L', LAN_TARGET)]:
+        for key, tag, target in [('p', 'P', EXPLICIT_VPN), ('w', 'W', EXPLICIT_VPN),
+                                 ('p', 'P', DISCORD_TARGET), ('w', 'W', DISCORD_TARGET), ('r', 'L', LAN_TARGET)]:
             if line(proc(key, SERVER, tag, target)) != 'ready': raise ValueError('routing echo server not ready')
         def open_client(source, expected='P'):
             client = proc('c', CLIENT, source, UNMATCHED)
@@ -303,6 +325,24 @@ def qualify(renderer, policy, output):
         sample('sample', 'P', policy_client)
         sample('new', 'W', policy_client)
         sample('new '+EXPLICIT_VPN, 'P', policy_client)
+
+        ns('r', 'nft', '-f', '-', data=rendered['tunnel_discord'])
+
+        def discord_path(source, port, kind):
+            return ns('c', 'python3', '-c', DISCORD_PACKET, source, DISCORD_TARGET, port, kind).strip()
+
+        if discord_path('192.168.8.3', 33100, 'ordinary') != 'W':
+            raise ValueError('unlearned UDP was not direct in Tunnel')
+        if discord_path(ANCHOR_CLIENT, 33101, 'discovery') != 'W':
+            raise ValueError('Discord learning accepted a client outside its configured scope')
+        if discord_path('192.168.8.3', 33102, 'discovery') != 'P':
+            raise ValueError('Discord discovery did not go through the tunnel')
+        if discord_path('192.168.8.3', 33103, 'ordinary') != 'P':
+            raise ValueError('a fresh UDP flow did not use the learned Discord endpoint')
+        ns('r', 'nft', '-f', '-', data=f'add element inet flr custom_direct_dns4 {{ {DISCORD_TARGET} timeout 1m }}\n')
+        if discord_path('192.168.8.3', 33104, 'discovery') != 'W':
+            raise ValueError('Discord learning overrode an explicit Direct rule')
+        ns('r', 'nft', '-f', '-', data=f'delete element inet flr custom_direct_dns4 {{ {DISCORD_TARGET} }}\n')
 
         # A shared Direct DNS address stays protected while either VPN answer
         # is live. Let the kernel expire General without republishing the sets.
@@ -386,11 +426,12 @@ def qualify(renderer, policy, output):
             'lan_reachable_with_vpn_down': True, 'tcp_udp_old_proxy_survived_mode_change': True,
             'direct_mode_wan_guard_dropped_packets': direct_drops,
             'direct_ignores_vpn_and_device_rules': True,
+            'discord_media_routing_verified': True,
             'shared_dns_binding_timeouts_protect_tcp_udp': True,
             'anchored_tcp_udp_survived_carrier_retirement': True,
             'anchored_forward_guard_dropped_packets': anchor_forward_drops,
             'anchored_output_guard_dropped_packets': anchor_output_drops}
-        validate_receipt(record,os.environ.get('GITHUB_SHA',''))
+        validate_receipt(record,os.environ.get('GITHUB_SHA',''), require_discord=True)
         output.write_text(json.dumps(record,indent=2)+'\n')
     finally:
         for p in reversed(processes):

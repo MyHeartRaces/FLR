@@ -97,7 +97,7 @@ func TestRoutingPolicyTransactionKeepsPriorBindingsOnFailure(t *testing.T) {
 	if err := b.ApplyPolicy(base.ForMode(policy.ModeTunnel), static); !errors.Is(err, rejected) {
 		t.Fatalf("wanted rejection, got %v", err)
 	}
-	if b.pol.Load() != base || !strings.HasPrefix(last, static) || !strings.Contains(last, "direct_domains4 { 198.51.100.21") {
+	if b.pol.Load() != base || !strings.HasPrefix(last, static) || strings.Contains(last, "198.51.100.21") {
 		t.Fatalf("failed publication changed the broker or was not transactional: %s", last)
 	}
 	fail = false
@@ -107,8 +107,49 @@ func TestRoutingPolicyTransactionKeepsPriorBindingsOnFailure(t *testing.T) {
 	if err := b.ApplyPolicy(base.ForMode(policy.ModeTunnel), static); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.Replace(oldView, "unlisted.example", records); err != nil || !strings.Contains(last, "direct_domains4 { 198.51.100.21") {
+	if err := k.Replace(oldView, "unlisted.example", records); err != nil || strings.Contains(last, "direct_domains4 { 198.51.100.21") || strings.Contains(last, "services4 { 198.51.100.21") {
 		t.Fatalf("late answer did not use the committed classifier: %v\n%s", err, last)
+	}
+}
+
+func TestTunnelDNSFallbackDoesNotPreemptDiscordLearning(t *testing.T) {
+	tunnel := tunnelWithDirectDomainException(t)
+	const ordinary, explicit = "ordinary.example.org.", "exception.example.org."
+	var batch string
+	writer := NewKernelMappings()
+	writer.apply = func(req string) error { batch = req; return nil }
+	b := New(tunnel, StaticRoute{Channel: contract.AWG}, writer)
+	resolve := func(name, ip string) {
+		t.Helper()
+		q := new(mdns.Msg).SetQuestion(name, mdns.TypeA)
+		answer := new(mdns.Msg).SetReply(q)
+		answer.Answer = []mdns.RR{rr(name + " 240 IN A " + ip)}
+		b.cache.Put(View{ID: "direct", Generation: 1}, q, answer, time.Now())
+		reply, err := b.ResolveClient(context.Background(), q, View{})
+		if err != nil || len(reply.Answer) != 1 {
+			t.Fatalf("DNS reply for %s: %v %v", name, reply, err)
+		}
+	}
+	resolve(ordinary, "198.51.100.21")
+	resolve(explicit, "198.51.100.22")
+	if strings.Contains(batch, "198.51.100.21") || !strings.Contains(batch, "custom_direct_dns4 { 198.51.100.22 timeout ") {
+		t.Fatalf("only explicit Direct may preempt Discord endpoint learning:\n%s", batch)
+	}
+	if err := b.ApplyPolicy(tunnel.ForMode(policy.ModeProxy), ""); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(batch, "services4 { 198.51.100.21 timeout ") {
+		t.Fatalf("still-valid DNS answer was lost on mode change:\n%s", batch)
+	}
+	snapshot := writer.bindings.reclassified(time.Now().Add(4*time.Minute), ClassifierFor(tunnel.ForMode(policy.ModeProxy)))
+	if len(snapshot.names) != 0 {
+		t.Fatal("reclassification extended an issued DNS answer past its TTL")
+	}
+	if err := b.ApplyPolicy(tunnel, ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(batch, "198.51.100.21") || !strings.Contains(batch, "custom_direct_dns4 { 198.51.100.22 timeout ") {
+		t.Fatalf("reclassification reinstalled a Direct binding for the fallback answer:\n%s", batch)
 	}
 }
 

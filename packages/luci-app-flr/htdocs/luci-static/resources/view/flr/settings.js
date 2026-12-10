@@ -42,13 +42,39 @@ return view.extend({
      if(qosEnabled.checked && up===0 && down===0)throw new Error(_('To enable CAKE, set at least one rate.'));
      return {operation:'settings',settings:{tunnel_qos:{enabled:qosEnabled.checked,upload_kbit:up,download_kbit:down}}};})];
   }
+  var discord=[];
+  if(typeof s.options.discord_media_lan==='boolean') {
+   var savedClients=Array.isArray(s.options.discord_media_clients)?s.options.discord_media_clients:[];
+   var scope=s.options.discord_media_lan?'lan':savedClients.length?'devices':'off';
+   var discordIPs=controlE('input',{'data-field':'discord_media_clients',value:savedClients.join(', '),placeholder:_('Separate addresses with commas or spaces')});
+   var discordClients=E('div',{hidden:scope==='devices'?null:true},[flr.field(_('Device IPv4 addresses'),discordIPs)]);
+   function scopeOption(value,label){return E('option',{value:value,selected:scope===value?true:null},label);}
+   var discordScope=controlE('select',{'data-field':'discord_media_scope',change:function(){discordClients.hidden=discordScope.value!=='devices';}},[
+    scopeOption('lan',_('Whole LAN')),scopeOption('devices',_('Selected devices')),scopeOption('off',_('Disabled'))]);
+   discord=[E('h3',{},_('Discord voice and Go Live')),
+    E('p',{},_('Route detected Discord UDP media through the VPN in Tunnel mode. Device routes and explicit routing rules take priority.')),
+    flr.field(_('Discord media scope'),discordScope),discordClients,
+    flr.action(_('Save Discord media'),function(){
+     var mode=discordScope.value,clients=mode==='lan'?savedClients:[];
+     if(mode==='devices'){
+      clients=discordIPs.value.split(/[\s,]+/).filter(Boolean);
+      if(!clients.length)throw new Error(_('Enter at least one device IPv4 address.'));
+     }
+     return {operation:'settings',settings:{discord_media_lan:mode==='lan',discord_media_clients:clients}};
+    },function(result){
+     if(result.options && Array.isArray(result.options.discord_media_clients)){
+      savedClients=result.options.discord_media_clients;
+      discordIPs.value=savedClients.join(', ');
+     }
+    })];
+  }
   var devices=E('div');
   function updateDevices(map){devices.replaceChildren(E('pre',{},[JSON.stringify(map || {},null,2)]));}
   updateDevices(s.options.profiles);
   return E('div',{class:'flr-page'},[flr.style(),E('h2',{},_('FLR settings')),
    E('p',{},_('Protocol choice, VPS connections, fallback priority and configurations are on the "Proxy" page.')),
    E('p',{},_('The routing mode, custom rules and the routing policy are on the "Routing" page.'))
-  ].concat(qos,[
+  ].concat(discord,qos,[
    E('h3',{},_('AWG resilience')),
    E('p',{},_('Two independent providers: Cloudflare and Google. The HTTPS/DNS request time covers the whole request; it is not ICMP and no proof of intentional throttling. The threshold applies to each provider. A single error or a failure of one provider does not switch AWG.')),
    E('p',{},_('The minimum rounds are at most window/5 + 1. Recovery thresholds and their multiplier must be below the slowdown thresholds. The effective threshold is the maximum of the given time and baseline time × multiplier; while there is no baseline, the given time is used. Learning happens only below the recovery thresholds. Returning needs both providers and both protocols without a pause longer than the set limit (30 s by default). Turning the detector off keeps three complete failures, a missing interface and the return qualification.')),

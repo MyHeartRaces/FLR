@@ -277,6 +277,12 @@ func DecodeSettings(b []byte) (Settings, error) {
 	if s.ProfileSelection == "" {
 		s.ProfileSelection = "auto"
 	}
+	if !s.Options.DiscordMediaWholeLAN() {
+		s.Options.DiscordMediaLAN = nil
+	}
+	if len(s.Options.DiscordMediaClients) == 0 {
+		s.Options.DiscordMediaClients = nil
+	}
 	repairDirectBind(&s)
 	return s, validateSettings(s, true)
 }
@@ -284,7 +290,11 @@ func readSettingsAt(dir string) (Settings, error) {
 	path := filepath.Join(dir, "settings.json")
 	info, e := os.Lstat(path)
 	if os.IsNotExist(e) {
-		return DefaultSettings(), nil
+		s := DefaultSettings()
+		// A fresh installation starts with whole-LAN learning in Tunnel.
+		// An existing file without a scope retains its previous behavior.
+		s.Options.DiscordMediaLAN = new(true)
+		return s, nil
 	}
 	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 1<<20 {
 		return Settings{}, fmt.Errorf("private settings file rejected")

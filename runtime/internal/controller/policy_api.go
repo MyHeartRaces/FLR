@@ -143,10 +143,10 @@ func (c routingProfile) overlayBackupDir() string { return filepath.Join(c.root(
 func (c routingProfile) customRulesPath() string  { return filepath.Join(c.root(), customRulesFile) }
 
 func (c routingProfile) sourceName(dir string) string {
-	if dir != routingImageDir {
-		return "overlay"
+	if dir == routingImageDir || dir == policy.StockDir(routingImageDir, c.name) {
+		return "image"
 	}
-	return "image"
+	return "overlay"
 }
 
 func errText(e error) string {
@@ -298,23 +298,26 @@ func (c routingProfile) applyRouting() (routingApply, error) {
 }
 
 func (c routingProfile) loadInstalled() (*policy.Policy, string, error, error) {
-	dir := c.overlayDir()
-	if c.name != policy.ModeTunnel {
-		return policy.LoadInstalledAt(dir, routingImageDir)
-	}
 	if c.unseededTunnel() {
-		return c.routingProfile(policy.ModeSplit).loadInstalled()
+		full := c.routingProfile(policy.ModeSplit)
+		p, dir, overlayErr, err := full.loadProfilePolicy(policy.ModeFull)
+		if err != nil || overlayErr != nil || full.sourceName(dir) == "overlay" {
+			return p, dir, overlayErr, err
+		}
 	}
+	return c.loadProfilePolicy(c.name)
+}
+
+func (c routingProfile) loadProfilePolicy(mode string) (*policy.Policy, string, error, error) {
 	source := c.policySource()
-	if source == "pending" || exists(filepath.Join(c.root(), tunnelPolicySwapDir)) {
+	tunnel := c.name == policy.ModeTunnel
+	if source == "pending" || (tunnel && exists(filepath.Join(c.root(), tunnelPolicySwapDir))) {
 		p, err := policy.Load(routingImageDir)
-		return p, routingImageDir, fmt.Errorf("Tunnel policy change interrupted; restore its backup or import a policy"), err
+		return p, routingImageDir, fmt.Errorf("routing policy change interrupted; restore its backup or import a policy"), err
 	}
-	p, loaded, overlayErr, err := policy.LoadInstalledAt(dir, routingImageDir)
-	if err == nil && overlayErr == nil && loaded == routingImageDir && source != "image" {
-		overlayErr = fmt.Errorf("Tunnel policy overlay missing; restore its backup or import a policy")
-	}
-	return p, loaded, overlayErr, err
+	expectedOverlay := source == "overlay" ||
+		(source == "" && ((tunnel && !c.unseededTunnel()) || exists(c.policySourcePath())))
+	return policy.LoadStockAt(c.overlayDir(), routingImageDir, mode, expectedOverlay)
 }
 
 func (c routingProfile) loadRoutingPolicy() (*policy.Policy, routingApply, error) {
@@ -671,14 +674,15 @@ func (c routingProfile) routingFingerprint() string {
 	h := sha256.New()
 	fmt.Fprintln(h, c.name)
 	paths := []string{c.customRulesPath()}
-	dirs := []string{c.overlayDir(), routingImageDir}
+	paths = append(paths, c.policySourcePath())
+	dirs := []string{c.overlayDir(), routingImageDir, policy.StockDir(routingImageDir, c.name)}
 	if c.name == policy.ModeTunnel {
-		paths = append(paths, filepath.Join(c.root(), tunnelPolicySourceFile), filepath.Join(c.root(), tunnelPolicySwapDir))
+		paths = append(paths, filepath.Join(c.root(), tunnelPolicySwapDir))
 	}
 	if c.unseededTunnel() {
 		full := c.routingProfile(policy.ModeSplit)
 		dirs = append(dirs, full.overlayDir())
-		paths = append(paths, full.customRulesPath())
+		paths = append(paths, full.customRulesPath(), full.policySourcePath())
 	}
 	for _, dir := range dirs {
 		paths = append(paths, dir, filepath.Join(dir, "policy.json"))
@@ -1012,7 +1016,10 @@ func (c routingProfile) installOverlay(candidate string) (func(), func() error, 
 	had := exists(overlay)
 	previousSource := c.policySource()
 	if previousSource == "" {
-		previousSource = "overlay"
+		previousSource = "image"
+		if had || c.name == policy.ModeTunnel {
+			previousSource = "overlay"
+		}
 	}
 	// The old backup is set aside, not deleted, until the whole import has
 	// succeeded (keep), so a failed import loses no recovery point.
@@ -1035,7 +1042,7 @@ func (c routingProfile) installOverlay(candidate string) (func(), func() error, 
 		}
 	}
 	// A crash can leave no active overlay or a new overlay without its
-	// accompanying custom rules. Keep Tunnel protected in either case.
+	// accompanying custom rules. Keep the profile protected in either case.
 	if e := c.recordPolicySource("pending"); e != nil {
 		restoreBackup()
 		return nil, nil, e
@@ -1062,7 +1069,7 @@ func (c routingProfile) installOverlay(candidate string) (func(), func() error, 
 	}
 	undo := func() {
 		// The custom rules rename may already have happened before its
-		// fsync failed. Leave Tunnel pending if we cannot restore that file.
+		// fsync failed. Leave the profile pending if we cannot restore that file.
 		if os.RemoveAll(overlay) == nil && restoreOverlay() {
 			privatefile.SyncDir(c.root())
 		}

@@ -419,6 +419,26 @@ test('settings tunnel CAKE sends the complete object, bounds rates and hides for
  for(const control of render({enabled:true,upload_kbit:45000,download_kbit:0},false).filter(n=>n.attrs&&['upload_kbit','download_kbit'].includes(n.attrs['data-field'])))assert.equal(control.disabled,true);
 });
 
+test('settings Discord media saves whole-LAN, selected-device and off scopes',()=>{
+ const render=(options,canWrite=true)=>allNodes(viewModule('settings',canWrite).render([{options},{}]));
+ const nodes=render({discord_media_lan:true,discord_media_clients:['10.240.5.20']});
+ const field=(list,key)=>list.find(n=>n.attrs&&n.attrs['data-field']===key);
+ const scope=field(nodes,'discord_media_scope'),clients=field(nodes,'discord_media_clients');
+ assert.equal(scope.value,'lan');
+ assert.equal(clients.value,'10.240.5.20');
+ const action=nodes.find(n=>n.name===translate('Save Discord media'));
+ const patch=()=>JSON.parse(JSON.stringify(action.request())).settings;
+ assert.deepEqual(patch(),{discord_media_lan:true,discord_media_clients:['10.240.5.20']});
+ scope.value='devices';clients.value='10.240.5.20,  10.240.5.21';
+ assert.deepEqual(patch(),{discord_media_lan:false,discord_media_clients:['10.240.5.20','10.240.5.21']});
+ clients.value='';assert.throws(patch,/IPv4/);
+ scope.value='off';assert.deepEqual(patch(),{discord_media_lan:false,discord_media_clients:[]});
+ assert.equal(field(render({discord_media_lan:false,discord_media_clients:['10.240.5.20']}),'discord_media_scope').value,'devices');
+ assert.equal(field(render({discord_media_lan:false,discord_media_clients:[]}),'discord_media_scope').value,'off');
+ assert.equal(field(render({}),'discord_media_scope'),undefined);
+ assert.equal(field(render({discord_media_lan:true},false),'discord_media_scope').disabled,true);
+});
+
 // ---- i18n -----------------------------------------------------------------
 const MSGID=/_\('((?:[^'\\]|\\.)*)'\)/g;
 function sources(){return ['flr.js',...VIEWS.map(p=>'view/flr/'+p+'.js')].map(f=>[f,fs.readFileSync(path.join(root,'htdocs/luci-static/resources',f),'utf8')]);}

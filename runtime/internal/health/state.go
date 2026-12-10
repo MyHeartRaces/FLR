@@ -18,6 +18,9 @@ type TargetResult struct {
 	UDP           bool  `json:"udp"`
 	TCPDurationMS int64 `json:"tcp_duration_ms"`
 	UDPDurationMS int64 `json:"udp_duration_ms"`
+	// UDPRTTMS measures only the successful datagram exchange and is used
+	// for comparing carriers without changing the existing health timings.
+	UDPRTTMS int64 `json:"-"`
 	// Diagnostic evidence is kept out of the existing health/export schema.
 	TCPObservation ProbeObservation `json:"-"`
 	UDPObservation ProbeObservation `json:"-"`

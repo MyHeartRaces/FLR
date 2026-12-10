@@ -125,7 +125,9 @@ func (m *Manager) cleanupChannel(channel contract.Channel, reason string) error 
 }
 
 func (m *Manager) deselectConnection() {
-	m.connectionState().active = nil
+	s := m.connectionState()
+	s.active = nil
+	s.latency = autoLatencyWindow{}
 	m.state.ActiveConnection = nil
 	m.state.AttemptSequence = 0
 	m.state.Active = nil

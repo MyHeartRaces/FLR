@@ -24,6 +24,9 @@ type View struct {
 	Channel    contract.Channel
 	// Alias is an upstream name queried for a rewritten client name.
 	Alias string
+	// Retain the answer for TTL-preserving reclassification without taking it
+	// out of the Tunnel fallback, where Discord media discovery runs.
+	tunnelDirectFallback bool
 }
 type namedBinding struct {
 	Name    string
@@ -104,6 +107,9 @@ func (s *Bindings) Snapshot(now time.Time) map[mappingTarget]time.Time {
 		for ip, expiry := range b.Records {
 			if !expiry.After(now) {
 				delete(b.Records, ip)
+				continue
+			}
+			if set == "" {
 				continue
 			}
 			target := mappingTarget{IP: ip, Set: set}
@@ -335,6 +341,9 @@ func (k *KernelMappings) flush() {
 }
 
 func mappingSet(v View) string {
+	if v.tunnelDirectFallback {
+		return ""
+	}
 	switch v.Class {
 	case contract.Games:
 		return "games4"

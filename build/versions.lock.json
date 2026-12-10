@@ -92,7 +92,7 @@
     "upload_artifact": "ea165f8d65b6e75b540449e92b4886f43607fa02"
   },
   "runtime": {
-    "version": "0.9",
+    "version": "1.0",
     "go_version": "stable",
     "dependencies": {
       "github.com/miekg/dns": "v1.1.68",

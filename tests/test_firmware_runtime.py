@@ -2,6 +2,7 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
@@ -12,6 +13,29 @@ spec.loader.exec_module(lib)
 LOCK = json.loads((PROJECT / 'build/versions.lock.json').read_text())
 
 class FirmwareRuntime(unittest.TestCase):
+    def test_release_contains_exact_stock_policy_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / 'source'
+            for name in ('full-proxy', 'tunnel'):
+                path = source / 'stock' / name / 'policy.json'
+                path.parent.mkdir(parents=True)
+                path.write_text('{"version":3}')
+            image = Path(temp) / 'image'
+            shutil.copytree(source, image)
+
+            digests = lib.check_stock_policy_payload(source, image)
+            self.assertEqual(set(digests), {
+                'stock/full-proxy/policy.json', 'stock/tunnel/policy.json',
+            })
+
+            (image / 'stock/tunnel/policy.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'firmware routing policy differs'):
+                lib.check_stock_policy_payload(source, image)
+
+            (source / 'stock/tunnel/policy.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'stock routing policies are missing'):
+                lib.check_stock_policy_payload(source, image)
+
     def test_native_hash_required(self):
         lock = copy.deepcopy(LOCK)
         lock['native'] = {'xray': {'version':'26.3.27','url':'https://github.com/XTLS/Xray-core/releases/download/v26.3.27/Xray-linux-arm64-v8a.zip'}}

@@ -154,11 +154,13 @@ func TestTruncatedUDPResponseRetriesOverTCP(t *testing.T) {
 		t.Fatal(e)
 	}
 	var calls atomic.Int32
+	var truncateUDP atomic.Bool
+	truncateUDP.Store(true)
 	handler := mdns.HandlerFunc(func(w mdns.ResponseWriter, q *mdns.Msg) {
 		calls.Add(1)
 		r := new(mdns.Msg)
 		r.SetReply(q)
-		if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
+		if _, ok := w.RemoteAddr().(*net.UDPAddr); ok && truncateUDP.Load() {
 			r.Truncated = true
 		} else {
 			r.Answer = []mdns.RR{rr("example.com. 60 IN A 8.8.8.8")}
@@ -175,9 +177,14 @@ func TestTruncatedUDPResponseRetriesOverTCP(t *testing.T) {
 	q.SetQuestion("example.com.", mdns.TypeA)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	r, e := Plain(ctx, q, packet.LocalAddr().String(), 0, "")
-	if e != nil || len(r.Answer) != 1 || calls.Load() != 2 {
-		t.Fatal("TCP truncation fallback failed", e, calls.Load())
+	r, rtt, e := PlainWithRTT(ctx, q, packet.LocalAddr().String(), 0, "")
+	if e != nil || len(r.Answer) != 1 || calls.Load() != 2 || rtt != 0 {
+		t.Fatal("TCP truncation fallback failed or reported a UDP RTT", e, calls.Load(), rtt)
+	}
+	truncateUDP.Store(false)
+	r, rtt, e = PlainWithRTT(ctx, q, packet.LocalAddr().String(), 0, "")
+	if e != nil || len(r.Answer) != 1 || calls.Load() != 3 || rtt <= 0 {
+		t.Fatal("successful UDP did not report its RTT", e, calls.Load(), rtt)
 	}
 }
 func TestCNAMECycleRejected(t *testing.T) {

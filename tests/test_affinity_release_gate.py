@@ -27,6 +27,9 @@ class AffinityReleaseGateTests(unittest.TestCase):
                      anchored_forward_guard_dropped_packets=2, anchored_output_guard_dropped_packets=2,
                      transport_simulation='isolated veth', real_tunnels_tested=False, hardware_tested=False)
         validate(valid, 'a'*40)
+        with self.assertRaisesRegex(ValueError, 'Discord'):
+            validate(valid, 'a'*40, require_discord=True)
+        validate({**valid, 'discord_media_routing_verified': True}, 'a'*40, require_discord=True)
         for key, value in [('qualified',False),('source','c'*40),('wan_leak',True),('wan_guard_dropped_packets',0),('hardware_tested',True),('real_tunnels_tested',True),('tcp_udp_old_proxy_survived',1),('explicit_vpn_blocked_with_vpn_down',False)]:
             with self.subTest(key=key):
                 record={**valid,key:value}

@@ -26,6 +26,12 @@ func TestRoutingFallbackIsPartOfNewFlowClassification(t *testing.T) {
 			t.Fatal(err)
 		}
 		mark := fmt.Sprintf("ct mark set (ct mark & 0x007fffff) | %#08x goto selected", contract.ClassMark(class))
+		if mode == policy.ModeTunnel {
+			if !strings.Contains(batch.Nft, "  "+mark+"\n }\n chain discord_discovery") {
+				t.Error("Tunnel must retain the Direct fallback after Discord classification")
+			}
+			mark = "goto discord_media"
+		}
 		if !strings.Contains(batch.Nft, "goto routing_default\n") || !strings.Contains(batch.Nft, "chain routing_default {\n  "+mark+"\n") {
 			t.Errorf("%s: missing mode fallback in classifier", mode)
 		}

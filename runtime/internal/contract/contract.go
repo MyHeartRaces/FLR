@@ -3,7 +3,7 @@ package contract
 type Class string
 type Channel string
 
-const RuntimeVersion = "0.9-runtime"
+const RuntimeVersion = "1.0-runtime"
 
 const (
 	Local       Class   = "local"

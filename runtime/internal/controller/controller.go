@@ -208,6 +208,11 @@ func (c *Controller) refreshLAN() {
 	if err != nil {
 		c.routerErr = err.Error()
 	} else {
+		options := c.settings.Options
+		if c.router != router && c.settings.EffectiveRoutingMode() == policy.ModeTunnel &&
+			(options.DiscordMediaWholeLAN() || len(options.DiscordMediaClients) != 0) {
+			c.routingDirty = true
+		}
 		c.router, c.routerErr = router, ""
 	}
 	known := c.router

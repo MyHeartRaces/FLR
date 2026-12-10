@@ -46,25 +46,35 @@ func validReply(q, r *mdns.Msg) error {
 	return nil
 }
 func Plain(ctx context.Context, q *mdns.Msg, server string, mark uint32, device string) (*mdns.Msg, error) {
+	reply, _, err := PlainWithRTT(ctx, q, server, mark, device)
+	return reply, err
+}
+
+// PlainWithRTT preserves normal DNS fallback, but only a successful UDP
+// exchange can report a datagram RTT.
+func PlainWithRTT(ctx context.Context, q *mdns.Msg, server string, mark uint32, device string) (*mdns.Msg, time.Duration, error) {
 	for _, network := range []string{"udp", "tcp"} {
 		c, e := DialMarked(ctx, network, server, mark, device)
 		if e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		client := &mdns.Client{Net: network, Timeout: 2 * time.Second}
-		r, _, e := client.ExchangeWithConnContext(ctx, q, &mdns.Conn{Conn: c, UDPSize: 4096})
+		r, rtt, e := client.ExchangeWithConnContext(ctx, q, &mdns.Conn{Conn: c, UDPSize: 4096})
 		c.Close()
 		if e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		if e = validReply(q, r); e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		if !r.Truncated {
-			return r, nil
+			if network == "tcp" {
+				rtt = 0
+			}
+			return r, rtt, nil
 		}
 	}
-	return nil, fmt.Errorf("truncated TCP DNS")
+	return nil, 0, fmt.Errorf("truncated TCP DNS")
 }
 func Fallback(ctx context.Context, q *mdns.Msg, list []Exchange) (*mdns.Msg, error) {
 	var last error = fmt.Errorf("no DNS upstream available")

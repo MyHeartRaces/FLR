@@ -86,6 +86,27 @@ def check_manifest(text, lock):
     return packages
 
 
+def check_stock_policy_payload(source, image):
+    def inventory(root):
+        if root.is_symlink():
+            raise ValueError('routing policy must not contain symlinks')
+        files = {}
+        for path in sorted(root.rglob('*')):
+            if path.is_symlink():
+                raise ValueError('routing policy must not contain symlinks')
+            if path.is_file():
+                files[path.relative_to(root).as_posix()] = sha256(path)
+        return files
+
+    expected = inventory(source)
+    required = {'stock/full-proxy/policy.json', 'stock/tunnel/policy.json'}
+    if not required <= expected.keys():
+        raise ValueError('stock routing policies are missing from the release source')
+    if inventory(image) != expected:
+        raise ValueError('firmware routing policy differs from the release source')
+    return expected
+
+
 def check_elf(path, static=False, machine=183):
     if machine not in (183, 62):
         raise ValueError('unapproved ELF machine')

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -436,16 +437,18 @@ func (c *Controller) HandleAPI(r control.APIRequest) (any, error) {
 			return c.safeSettings(), nil
 		}
 		var patch struct {
-			Enabled          *bool           `json:"enabled"`
-			DirectBypass     json.RawMessage `json:"direct_bypass"`
-			DirectProxy      json.RawMessage `json:"direct_proxy"`
-			HealthPolicy     json.RawMessage `json:"health_policy"`
-			WarmReserve      json.RawMessage `json:"warm_reserve"`
-			RoutingMode      *string         `json:"routing_mode"`
-			TunnelQoS        json.RawMessage `json:"tunnel_qos"`
-			ProfileSelection *string         `json:"profile_selection"`
-			PrimaryGroup     json.RawMessage `json:"primary_group"`
-			FamilyOrder      *[]string       `json:"family_order"`
+			Enabled             *bool           `json:"enabled"`
+			DirectBypass        json.RawMessage `json:"direct_bypass"`
+			DirectProxy         json.RawMessage `json:"direct_proxy"`
+			HealthPolicy        json.RawMessage `json:"health_policy"`
+			WarmReserve         json.RawMessage `json:"warm_reserve"`
+			DiscordMediaLAN     json.RawMessage `json:"discord_media_lan"`
+			DiscordMediaClients json.RawMessage `json:"discord_media_clients"`
+			RoutingMode         *string         `json:"routing_mode"`
+			TunnelQoS           json.RawMessage `json:"tunnel_qos"`
+			ProfileSelection    *string         `json:"profile_selection"`
+			PrimaryGroup        json.RawMessage `json:"primary_group"`
+			FamilyOrder         *[]string       `json:"family_order"`
 		}
 		if e = decodeStrict(r.Settings, &patch); e != nil {
 			return nil, e
@@ -482,6 +485,27 @@ func (c *Controller) HandleAPI(r control.APIRequest) (any, error) {
 				return nil, err
 			}
 			s.RoutingMode = mode
+		}
+		if len(patch.DiscordMediaLAN) != 0 {
+			var all *bool
+			if err := json.Unmarshal(patch.DiscordMediaLAN, &all); err != nil || all == nil {
+				return nil, fmt.Errorf("discord_media_lan must be a boolean")
+			}
+			s.Options.DiscordMediaLAN = nil
+			if *all {
+				s.Options.DiscordMediaLAN = all
+			}
+		}
+		if len(patch.DiscordMediaClients) != 0 {
+			var clients []string
+			if err := json.Unmarshal(patch.DiscordMediaClients, &clients); err != nil || clients == nil {
+				return nil, fmt.Errorf("discord_media_clients must be an array of private IPv4 addresses")
+			}
+			slices.Sort(clients)
+			if len(clients) == 0 {
+				clients = nil
+			}
+			s.Options.DiscordMediaClients = clients
 		}
 		if len(patch.TunnelQoS) != 0 {
 			q, err := decodeTunnelQoS(patch.TunnelQoS)
@@ -559,11 +583,19 @@ func (c *Controller) HandleAPI(r control.APIRequest) (any, error) {
 			return nil, e
 		}
 		disableOffline := patch.Enabled != nil && !*patch.Enabled && !c.live && (c.settings.Enabled || c.restorationPending())
+		discordScopeChanged := s.EffectiveRoutingMode() == policy.ModeTunnel &&
+			(s.Options.DiscordMediaWholeLAN() != c.settings.Options.DiscordMediaWholeLAN() ||
+				!slices.Equal(s.Options.DiscordMediaClients, c.settings.Options.DiscordMediaClients))
 		// Commit disabled intent before native restoration. A persistence failure
 		// therefore has no native effect; a partial native failure stays disabled
 		// and retains the ownership checkpoint for a safe retry, never reactivation.
 		if e = c.saveSettings(s); e != nil {
 			return nil, e
+		}
+		if discordScopeChanged {
+			c.mu.Lock()
+			c.routingDirty = true
+			c.mu.Unlock()
 		}
 		c.registry.FamilyOrder = append([]string{}, s.FamilyOrder...)
 		if disableOffline {
@@ -667,6 +699,12 @@ func (c *Controller) safeSettings() Settings {
 	c.mu.RLock()
 	s.DirectProxy = c.effectiveDirect()
 	c.mu.RUnlock()
+	// Explicitly report the disabled scope for LuCI feature detection. Omit
+	// unset fields from the persisted options so older readers can load them.
+	s.Options.DiscordMediaLAN = new(s.Options.DiscordMediaWholeLAN())
+	if s.Options.DiscordMediaClients == nil {
+		s.Options.DiscordMediaClients = []string{}
+	}
 	if s.Version == 2 {
 		s.PrimaryGroup, s.ProfileSelection, s.FamilyOrder = "", "auto", nil
 		// Report the effective policy; the stored form omits the default.

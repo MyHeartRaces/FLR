@@ -1,0 +1,33 @@
+{
+  "version": 3,
+  "source": "FLR public essentials; see policy/README.md",
+  "rules": [
+    {
+      "domain_suffix": [
+        "alfabank.ru",
+        "cbr.ru",
+        "domrfbank.ru",
+        "gazprombank.ru",
+        "gosuslugi.ru",
+        "gov.spb.ru",
+        "government.ru",
+        "mironline.ru",
+        "mos.ru",
+        "mosreg.ru",
+        "nalog.gov.ru",
+        "nalog.ru",
+        "nspk.ru",
+        "pochta.ru",
+        "psbank.ru",
+        "rshb.ru",
+        "sber.ru",
+        "sberbank.ru",
+        "sfr.gov.ru",
+        "sovcombank.ru",
+        "tbank.ru",
+        "tinkoff.ru",
+        "vtb.ru"
+      ]
+    }
+  ]
+}

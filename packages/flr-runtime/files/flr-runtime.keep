@@ -33,6 +33,7 @@
 # Optional configuration for the operator-managed stable egress bridge.
 /etc/flr-runtime/continuity.json
 # Private routing policy overlay (policy/README.md); the image never ships one.
+/etc/flr-runtime/policy.source
 /etc/flr-runtime/policy/policy.json
 /etc/flr-runtime/policy/rulesets/local-domains.json
 /etc/flr-runtime/policy/rulesets/local-ips.json

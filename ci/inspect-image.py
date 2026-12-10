@@ -13,7 +13,7 @@ import tempfile
 
 from upgrade_archive import check_keep
 
-from buildlib import check_elf, check_manifest, check_sysupgrade, sha256, check_sing_box_capabilities, check_native_lock, check_runtime_root, check_conntrack_accounting, check_queue_modules, load_resolved_lock
+from buildlib import check_elf, check_manifest, check_sysupgrade, sha256, check_sing_box_capabilities, check_native_lock, check_runtime_root, check_conntrack_accounting, check_queue_modules, check_stock_policy_payload, load_resolved_lock
 
 
 def main():
@@ -27,7 +27,7 @@ def main():
         raise ValueError('matching kernel qualification required for release')
     spec=importlib.util.spec_from_file_location('flr_affinity_release',Path('/work/ci/session-continuity.py'))
     gate=importlib.util.module_from_spec(spec);spec.loader.exec_module(gate)
-    gate.validate_receipt(json.loads(affinity_path.read_text()),os.environ.get('GIT_COMMIT'))
+    gate.validate_receipt(json.loads(affinity_path.read_text()),os.environ.get('GIT_COMMIT'), require_discord=True)
     target = builder / "bin/targets/mediatek/filogic"
     images = list(target.glob("*glinet_gl-mt6000-squashfs-sysupgrade.bin"))
     if len(images) != 1:
@@ -62,6 +62,7 @@ def main():
         if sdk_report.get("resolved_lock_sha256") != sha256(lock_path):
             raise ValueError("SDK/image resolved engine selection differs")
         check_runtime_root(root, lock, sdk_report)
+        stock_policy_hashes = check_stock_policy_payload(Path('/work/policy'), root / 'usr/share/flint-vpn/policy')
         check_conntrack_accounting(root)
         check_keep(root)
         check_queue_modules(root, lock)
@@ -102,6 +103,7 @@ def main():
             "routing_dns_failover_implemented": True, "runtime_controller_implemented": True,
             "isp_bypass_tested": False, "direct_bypass_enabled": False,
             "runtime_native_payload_sha256": sdk_report["payload_sha256"],
+            "routing_policy_sha256": stock_policy_hashes,
         }
     # Export after every validation succeeded; the uploader sees nothing on failure.
     release = output / "release"

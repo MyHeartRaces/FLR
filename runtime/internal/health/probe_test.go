@@ -12,15 +12,15 @@ func TestProbeAggregatesIndependentTargetsAndKeepsProtocolTiming(t *testing.T) {
 		calls <- t.name + "/tcp"
 		return t.name == "google", 120
 	}
-	udp := func(_ context.Context, t probeTarget) (bool, int64) {
+	udp := func(_ context.Context, t probeTarget) (bool, int64, time.Duration) {
 		calls <- t.name + "/udp"
-		return t.name == "cloudflare", 35
+		return t.name == "cloudflare", 35, 18 * time.Millisecond
 	}
 	r := probeTargets(context.Background(), true, tcp, udp)
-	if !r.TCP || !r.UDP || r.Targets[1].TCPDurationMS != 120 || r.Targets[0].UDPDurationMS != 35 {
+	if !r.TCP || !r.UDP || r.Targets[1].TCPDurationMS != 120 || r.Targets[0].UDPDurationMS != 35 || r.Targets[0].UDPRTTMS != 18 {
 		t.Fatal("aggregation/timing", r)
 	}
-	if r.Targets[0].TCPDurationMS != 0 || r.Targets[1].UDPDurationMS != 0 {
+	if r.Targets[0].TCPDurationMS != 0 || r.Targets[1].UDPDurationMS != 0 || r.Targets[1].UDPRTTMS != 0 {
 		t.Fatal("failure published success timing")
 	}
 	if r.Targets[0].TCPObservation.Outcome != "failed" || r.Targets[1].UDPObservation.Outcome != "failed" ||
@@ -33,7 +33,10 @@ func TestProbeAggregatesIndependentTargetsAndKeepsProtocolTiming(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		<-calls
 	}
-	r = probeTargets(context.Background(), false, tcp, func(context.Context, probeTarget) (bool, int64) { t.Error("TCP-only probed UDP"); return false, 0 })
+	r = probeTargets(context.Background(), false, tcp, func(context.Context, probeTarget) (bool, int64, time.Duration) {
+		t.Error("TCP-only probed UDP")
+		return false, 0, 0
+	})
 	if !r.TCP || r.UDP || r.Targets[0].UDPObservation.Outcome != "" {
 		t.Fatal("capability result", r)
 	}
@@ -57,7 +60,10 @@ func TestProbeUsesSharedDeadlineAndFixedIndependentSockets(t *testing.T) {
 		<-ctx.Done()
 		return false, 0
 	}
-	r := probeTargets(ctx, true, f, f)
+	r := probeTargets(ctx, true, f, func(ctx context.Context, target probeTarget) (bool, int64, time.Duration) {
+		ok, elapsed := f(ctx, target)
+		return ok, elapsed, 0
+	})
 	if r.TCP || r.UDP || r.Targets[0].TCPObservation.Outcome != "cancelled" {
 		t.Fatal("cancelled success")
 	}

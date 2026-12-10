@@ -13,9 +13,8 @@ import (
 // flows and AWG connections rank above it (they failed, or were cooling when
 // the proxy was chosen). Owner decision: the warm reserve stays on and takes
 // new flows first on an AWG failure; AWG candidates are then tried again in
-// their configured order, main before spare, so new flows return to AWG as
-// soon as one qualifies. Nothing on the proxy slot changes: its process and
-// existing flows stay, and it remains the retained reserve after the switch.
+// their configured order, main before spare, until one qualifies. The proxy
+// process and its existing flows stay, including when it becomes the reserve.
 //
 // It runs only after a fallback (a native AWG identity was configured when the
 // proxy became the default, or an AWG candidate ranked above it was tried and
@@ -24,8 +23,8 @@ import (
 //
 // Pacing and hysteresis:
 //   - The configured native identity is measured every round beside the slot
-//     (connectionProbes); a healthy one past its cool-down fails back through
-//     the ordinary check in StepConnections, not here.
+//     (connectionProbes). StepConnections decides whether a healthy native
+//     path past its cool-down should become active again.
 //   - A configured native ranked above the proxy that is healthy, recovering
 //     (its last sample was clean) or unmeasured this round is never displaced:
 //     its recovery window decides.
@@ -34,9 +33,9 @@ import (
 //     replacement retires only AWG conntrack (no new flows use AWG while the
 //     proxy is the default). A switched-in candidate that fails its probe is
 //     cooled exactly like a failed sweep attempt (30 s doubling to 5 min).
-//   - A switched-in candidate is selected only when its health state is up
-//     under the policy and the sample just taken passed TCP and UDP.
-func (m *Manager) readvanceAWG(ctx context.Context, now time.Time, candidates []connection.Connection, activeRank int, nativeSample connectionSample, generation uint64) {
+//   - A switched-in candidate must first pass HTTPS and UDP. Latency-aware Auto
+//     leaves traffic on the healthy proxy while the native carrier is compared.
+func (m *Manager) readvanceAWG(ctx context.Context, now time.Time, candidates []connection.Connection, activeRank int, nativeSample connectionSample, generation uint64, rankByLatency bool) {
 	s := m.connectionState()
 	if !s.readvance || s.awg == nil || ctx.Err() != nil || m.requestedGeneration.Load() != generation || m.state.Generation != generation || m.state.Pending || m.cleanupPending || m.slotCleanupPending {
 		return
@@ -102,7 +101,11 @@ func (m *Manager) readvanceAWG(ctx context.Context, now time.Time, candidates []
 			return
 		}
 		if state.Healthy() && state.Last.TCP && state.Last.UDP {
-			m.selectConnection(c, state, generation, attempt)
+			if rankByLatency {
+				attempt.Outcome = "ok"
+			} else {
+				m.selectConnection(c, state, generation, attempt)
+			}
 			return
 		}
 		if !state.Last.TCP || !state.Last.UDP {

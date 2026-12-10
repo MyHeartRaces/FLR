@@ -1,0 +1,9 @@
+{
+  "format": "flint2-home-vpn-routing-policy",
+  "version": 3,
+  "status": "public-stock-profile",
+  "default_class": "vpn-general",
+  "profile": "tunnel",
+  "rules_revision": "2026-12-10",
+  "note": "Explicit destinations use the VPN. Other public traffic uses the ISP."
+}

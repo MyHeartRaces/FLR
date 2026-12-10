@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	tunnelProfileDir       = "routing-tunnel"
-	tunnelPolicySourceFile = "policy.source"
-	tunnelPolicySwapDir    = "policy.swap"
+	tunnelProfileDir    = "routing-tunnel"
+	policySourceFile    = "policy.source"
+	tunnelPolicySwapDir = "policy.swap"
 )
 
 // Keep the Full proxy layout readable by old firmware. Tunnel has its own
@@ -57,12 +57,12 @@ func (r routingProfile) unseededTunnel() bool {
 	return os.IsNotExist(err)
 }
 
+func (r routingProfile) policySourcePath() string {
+	return filepath.Join(r.root(), policySourceFile)
+}
+
 func (r routingProfile) policySource() string {
-	if r.name != policy.ModeTunnel {
-		return ""
-	}
-	path := filepath.Join(r.root(), tunnelPolicySourceFile)
-	raw, err := privatefile.Read(path, len("overlay\n"))
+	raw, err := privatefile.Read(r.policySourcePath(), len("overlay\n"))
 	if err != nil {
 		return ""
 	}
@@ -79,11 +79,8 @@ func (r routingProfile) policySource() string {
 }
 
 func (r routingProfile) recordPolicySource(source string) error {
-	if r.name != policy.ModeTunnel {
-		return nil
-	}
-	if err := privatefile.Write(filepath.Join(r.root(), tunnelPolicySourceFile), []byte(source+"\n")); err != nil {
-		return fmt.Errorf("cannot save the Tunnel policy source: %w", err)
+	if err := privatefile.Write(r.policySourcePath(), []byte(source+"\n")); err != nil {
+		return fmt.Errorf("cannot save the routing policy source: %w", err)
 	}
 	return nil
 }
@@ -205,7 +202,7 @@ func (c *Controller) seedTunnelProfile() error {
 		return nil
 	}
 	full := c.routingProfile(policy.ModeSplit)
-	dir, overlayErr, err := full.installedDir()
+	_, dir, overlayErr, err := full.loadProfilePolicy(policy.ModeFull)
 	if err != nil {
 		return err
 	}
@@ -249,8 +246,8 @@ func (c *Controller) seedTunnelProfile() error {
 	}
 	// Copy the intentional use of the image only when there was no broken
 	// legacy overlay. The marker is durable before the profile is published.
-	if overlayErr == "" {
-		if err := privatefile.Write(filepath.Join(stage, tunnelPolicySourceFile), []byte(source+"\n")); err != nil {
+	if overlayErr == nil {
+		if err := privatefile.Write(filepath.Join(stage, policySourceFile), []byte(source+"\n")); err != nil {
 			return err
 		}
 	}
@@ -263,6 +260,13 @@ func (c *Controller) seedTunnelProfile() error {
 // Prepare before any routing write, including while the controller is offline.
 // Startup also calls this before serving requests or switching modes.
 func (c *Controller) prepareRoutingProfiles() error {
+	full := c.routingProfile(policy.ModeSplit)
+	source := full.policySource()
+	if (source == "image" || (source == "" && !exists(full.policySourcePath()))) && exists(full.overlayDir()) {
+		if err := full.recordPolicySource("overlay"); err != nil {
+			return err
+		}
+	}
 	if err := c.seedTunnelProfile(); err != nil {
 		return fmt.Errorf("cannot initialize independent routing profiles: %w", err)
 	}

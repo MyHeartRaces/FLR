@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -12,6 +13,124 @@ import (
 
 	"github.com/MyHeartRaces/FLR/runtime/internal/policy"
 )
+
+func stockRoutingAdmin(t *testing.T) *Controller {
+	t.Helper()
+	c := routingAdmin(t)
+	base := filepath.Join(routingImageDir, "policy.json")
+	raw, err := os.ReadFile(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta["stock_profiles"] = true
+	raw, err = json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, profile := range []struct{ dir, list, host string }{
+		{"full-proxy", "direct-essential", "bank.example.com"},
+		{"tunnel", "vpn-required", "video.example.com"},
+	} {
+		rules := map[string]string{
+			"local-domains": imageRulesets["local-domains"],
+			"local-ips":     imageRulesets["local-ips"],
+			profile.list:    fmt.Sprintf(`{"version":3,"rules":[{"domain":[%q]}]}`, profile.host),
+		}
+		writeRoutingPolicy(t, filepath.Join(routingImageDir, "stock", profile.dir), "public-stock-profile", rules)
+	}
+	return c
+}
+
+func TestStockRoutingProfilesReachLoadAndExport(t *testing.T) {
+	c := stockRoutingAdmin(t)
+	// Before startup, the read-only API must display the stock Tunnel
+	// image on a clean installation as well.
+	status := mustRouting(t, c, "routing-policy", map[string]any{"profile": "tunnel"})
+	if status["source"] != "image" || status["overlay_error"] != "" {
+		t.Fatalf("unexpected stock Tunnel status: %+v", status)
+	}
+	if err := c.prepareRoutingProfiles(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		profile, list    string
+		bank, video, any policy.Class
+	}{
+		{policy.ModeSplit, "direct-essential", policy.Direct, policy.General, policy.General},
+		{policy.ModeTunnel, "vpn-required", policy.Direct, policy.General, policy.Direct},
+	} {
+		profile := c.routingProfile(test.profile)
+		p, report, err := profile.loadRoutingPolicy()
+		if err != nil || report.Source != "image" || report.OverlayError != "" {
+			t.Fatalf("load %s: %+v %v", test.profile, report, err)
+		}
+		for domain, want := range map[string]policy.Class{
+			"bank.example.com": test.bank, "video.example.com": test.video, "unlisted.example.com": test.any,
+		} {
+			if got := p.ClassifyDomain(domain); got != want {
+				t.Errorf("%s %s routed %s, want %s", test.profile, domain, got, want)
+			}
+		}
+		raw, _, _, err := profile.routingBundleBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bundle routingBundle
+		if err := json.Unmarshal(raw, &bundle); err != nil {
+			t.Fatal(err)
+		}
+		if string(bundle.Rulesets[test.list]) == emptyRoutingRuleset {
+			t.Errorf("%s exports the empty neutral list", test.profile)
+		}
+	}
+}
+
+func TestFullProxyMissingExpectedOverlayKeepsNeutralVPN(t *testing.T) {
+	c := stockRoutingAdmin(t)
+	full := c.routingProfile(policy.ModeSplit)
+	writeRoutingPolicy(t, full.overlayDir(), "synthetic-overlay", overlayRulesets(1))
+	if err := c.prepareRoutingProfiles(); err != nil {
+		t.Fatal(err)
+	}
+	// An intentional reset enables the firmware defaults. Restoring the
+	// owner's backup should then make the overlay required again.
+	args := map[string]any{"profile": policy.ModeSplit, "accepted": true}
+	mustRouting(t, c, "routing-reset", args)
+	p, _, err := full.loadRoutingPolicy()
+	if err != nil || p.ClassifyDomain("bank.example.com") != policy.Direct {
+		t.Fatalf("reset did not select the stock profile: %v", err)
+	}
+	mustRouting(t, c, "routing-restore-backup", args)
+	if err := os.RemoveAll(full.overlayDir()); err != nil {
+		t.Fatal(err)
+	}
+	p, report, err := full.loadRoutingPolicy()
+	if err != nil || report.OverlayError == "" || p.ClassifyDomain("bank.example.com") != policy.General {
+		t.Fatalf("lost Full proxy overlay enabled new WAN exceptions: %+v %v", report, err)
+	}
+}
+
+func TestMissingStockTunnelDoesNotEnableISPDefault(t *testing.T) {
+	c := stockRoutingAdmin(t)
+	if err := c.prepareRoutingProfiles(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(routingImageDir, "stock")); err != nil {
+		t.Fatal(err)
+	}
+	p, report, err := c.routingProfile(policy.ModeTunnel).loadRoutingPolicy()
+	if err != nil || report.OverlayError == "" || p.IsTunnel() ||
+		p.ClassifyDomain("unknown.example.com") != policy.General {
+		t.Fatalf("missing stock profile did not preserve VPN routing: %+v %v", report, err)
+	}
+}
 
 func TestRoutingProfilesKeepIndependentRulesDuringModeChanges(t *testing.T) {
 	c := routingAdmin(t)
@@ -294,7 +413,7 @@ func TestInterruptedTunnelRestorePreservesBothOverlays(t *testing.T) {
 				if err := os.Rename(tunnel.overlayBackupDir(), tunnel.overlayDir()); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Remove(filepath.Join(tunnel.root(), tunnelPolicySourceFile)); err != nil {
+				if err := os.Remove(filepath.Join(tunnel.root(), policySourceFile)); err != nil {
 					t.Fatal(err)
 				}
 			}
