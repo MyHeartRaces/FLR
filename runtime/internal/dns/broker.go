@@ -186,13 +186,9 @@ func ClassifierFor(p *policy.Policy) Classifier {
 		}
 		return View{
 			ID: id, Generation: v.Generation, Class: class, Source: source, Channel: v.Channel, Alias: v.Alias,
-			tunnelDirectFallback: isTunnelDirectFallback(p, class, source),
+			tunnel: p.IsTunnel(),
 		}, true
 	}
-}
-
-func isTunnelDirectFallback(p *policy.Policy, class contract.Class, source string) bool {
-	return p != nil && p.IsTunnel() && class == contract.Direct && source == ""
 }
 
 func domainDecision(p *policy.Policy, name, alias string) (contract.Class, string) {
@@ -431,7 +427,7 @@ func (b *Broker) resolve(ctx context.Context, q *mdns.Msg, view View, rewrittenF
 		}
 	}
 	if (q.Question[0].Qtype == mdns.TypeA || needsAddress) && view.Class != contract.Local && !strings.HasPrefix(view.ID, "session:") && view.Source != "device-profile" && b.mappings != nil {
-		view.tunnelDirectFallback = isTunnelDirectFallback(pol, view.Class, view.Source)
+		view.tunnel = pol != nil && pol.IsTunnel()
 		if source == "" && view.Class == contract.General {
 			var direct, vpn []AddressTTL
 			for _, record := range rs {

@@ -7,6 +7,7 @@ import (
 	"github.com/MyHeartRaces/FLR/runtime/internal/policy"
 	mdns "github.com/miekg/dns"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,12 @@ type AddressTTL struct {
 	IP  netip.Addr
 	TTL time.Duration
 }
+
+const (
+	requiredRouteGrace = 15 * time.Minute
+	maxBindingNames    = 4096
+)
+
 type View struct {
 	ID         string
 	Generation uint64
@@ -23,15 +30,36 @@ type View struct {
 	Source     string
 	Channel    contract.Channel
 	// Alias is an upstream name queried for a rewritten client name.
-	Alias string
-	// Retain the answer for TTL-preserving reclassification without taking it
-	// out of the Tunnel fallback, where Discord media discovery runs.
-	tunnelDirectFallback bool
+	Alias  string
+	tunnel bool
 }
 type namedBinding struct {
 	Name    string
 	View    View
-	Records map[netip.Addr]time.Time
+	Records map[netip.Addr]time.Time // DNS expiries, before any routing grace
+}
+
+// Keep required destinations on the tunnel for clients that reconnect using
+// a cached address. The response and resolver cache keep their DNS TTLs.
+func (v View) routeExpiry(expiry time.Time) time.Time {
+	if v.tunnel && v.Class == contract.General && v.Source == "vpn-required" {
+		return expiry.Add(requiredRouteGrace)
+	}
+	return expiry
+}
+
+func (v View) bindingKey(name string) string {
+	key := v.ID + "/" + name
+	if v.Alias != "" {
+		key += "/" + v.Alias
+	}
+	return key
+}
+
+func (b *namedBinding) remember(ip netip.Addr, expiry time.Time) {
+	if expiry.After(b.Records[ip]) {
+		b.Records[ip] = expiry
+	}
 }
 
 type mappingTarget struct {
@@ -43,14 +71,12 @@ type Bindings struct{ names map[string]namedBinding }
 
 func NewBindings() *Bindings { return &Bindings{names: map[string]namedBinding{}} }
 func (s *Bindings) Replace(now time.Time, v View, name string, rs []AddressTTL) {
-	key := v.ID + "/" + name
-	if v.Alias != "" {
-		key += "/" + v.Alias
-	}
+	key := v.bindingKey(name)
 	b := namedBinding{Name: name, View: v, Records: map[netip.Addr]time.Time{}}
-	// Clients may still use addresses issued by an earlier answer until its TTL expires.
-	for ip, expiry := range s.names[key].Records {
-		if expiry.After(now) {
+	// A later answer may leave earlier routes valid for cached reconnects.
+	old := s.names[key]
+	for ip, expiry := range old.Records {
+		if old.View.routeExpiry(expiry).After(now) && v.routeExpiry(expiry).After(now) {
 			b.Records[ip] = expiry
 		}
 	}
@@ -60,10 +86,7 @@ func (s *Bindings) Replace(now time.Time, v View, name string, rs []AddressTTL) 
 			if ttl > time.Hour {
 				ttl = time.Hour
 			}
-			expiry := now.Add(ttl)
-			if expiry.After(b.Records[r.IP]) {
-				b.Records[r.IP] = expiry
-			}
+			b.remember(r.IP, now.Add(ttl))
 		}
 	}
 	if len(b.Records) == 0 {
@@ -87,12 +110,20 @@ func (s *Bindings) reclassified(now time.Time, f Classifier) *Bindings {
 	next := NewBindings()
 	for _, b := range s.names {
 		for ip, expiry := range b.Records {
-			if !expiry.After(now) {
+			if !b.View.routeExpiry(expiry).After(now) {
 				continue
 			}
-			if v, ok := f(b.Name, b.View, ip); ok {
-				next.Replace(now, v, b.Name, []AddressTTL{{IP: ip, TTL: expiry.Sub(now)}})
+			v, ok := f(b.Name, b.View, ip)
+			if !ok || !v.routeExpiry(expiry).After(now) {
+				continue
 			}
+			key := v.bindingKey(b.Name)
+			binding, present := next.names[key]
+			if !present {
+				binding = namedBinding{Name: b.Name, View: v, Records: map[netip.Addr]time.Time{}}
+			}
+			binding.remember(ip, expiry)
+			next.names[key] = binding
 		}
 	}
 	return next
@@ -105,6 +136,7 @@ func (s *Bindings) Snapshot(now time.Time) map[mappingTarget]time.Time {
 	for name, b := range s.names {
 		set := mappingSet(b.View)
 		for ip, expiry := range b.Records {
+			expiry = b.View.routeExpiry(expiry)
 			if !expiry.After(now) {
 				delete(b.Records, ip)
 				continue
@@ -123,6 +155,41 @@ func (s *Bindings) Snapshot(now time.Time) map[mappingTarget]time.Time {
 	}
 	return out
 }
+
+// DNS answers that still have a valid TTL take priority over grace entries
+// when reserving space for a new binding.
+func (s *Bindings) evictGraceOnly(now time.Time, needed int, updates map[string]bindingUpdate) bool {
+	type candidate struct {
+		name       string
+		lastExpiry time.Time
+	}
+	var candidates []candidate
+	for name, binding := range s.names {
+		if _, updating := updates[name]; updating {
+			continue
+		}
+		var lastExpiry time.Time
+		for _, expiry := range binding.Records {
+			if expiry.After(lastExpiry) {
+				lastExpiry = expiry
+			}
+		}
+		if !lastExpiry.After(now) {
+			candidates = append(candidates, candidate{name: name, lastExpiry: lastExpiry})
+		}
+	}
+	if len(candidates) < needed {
+		return false
+	}
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		return a.lastExpiry.Compare(b.lastExpiry)
+	})
+	for _, evicted := range candidates[:needed] {
+		delete(s.names, evicted.name)
+	}
+	return true
+}
+
 func AnswerRecords(m *mdns.Msg) ([]AddressTTL, error) {
 	return answerRecords(m, 0)
 }
@@ -202,14 +269,19 @@ func answerRecords(m *mdns.Msg, minTTL uint32) ([]AddressTTL, error) {
 type MappingWriter interface {
 	Replace(View, string, []AddressTTL) error
 }
+type bindingUpdate struct {
+	view    View
+	records []AddressTTL
+}
 type KernelMappings struct {
-	mu        sync.Mutex
-	applyMu   sync.Mutex
-	bindings  *Bindings
-	published map[mappingTarget]time.Time
-	pending   []chan error
-	flushing  bool
-	apply     func(string) error
+	mu                sync.Mutex
+	applyMu           sync.Mutex
+	bindings          *Bindings
+	published         map[mappingTarget]time.Time
+	pending           []chan error
+	flushing          bool
+	apply             func(string) error
+	publicationFailed bool
 	// classify, once set by a routing mode change, decides the view of every
 	// new binding, so an answer resolved under the previous policy cannot
 	// reinstall a binding the new policy does not make.
@@ -233,30 +305,42 @@ func (k *KernelMappings) Replace(v View, name string, rs []AddressTTL) error {
 	}
 	k.mu.Lock()
 	now := time.Now()
-	if len(k.bindings.names) >= 4096 {
-		k.bindings.Snapshot(now)
-		if len(k.bindings.names) >= 4096 {
-			k.mu.Unlock()
-			return fmt.Errorf("DNS mapping capacity reached")
-		}
-	}
+	updates := make(map[string]bindingUpdate)
 	if k.classify == nil {
-		k.bindings.Replace(now, v, name, rs)
+		updates[v.bindingKey(name)] = bindingUpdate{view: v, records: rs}
 	} else {
-		groups := map[string][]AddressTTL{}
-		views := map[string]View{}
 		for _, r := range rs {
 			if nv, ok := k.classify(name, v, r.IP); ok {
-				groups[nv.ID] = append(groups[nv.ID], r)
-				views[nv.ID] = nv
+				key := nv.bindingKey(name)
+				update := updates[key]
+				update.view = nv
+				update.records = append(update.records, r)
+				updates[key] = update
 			}
 		}
-		for id, group := range groups {
-			k.bindings.Replace(now, views[id], name, group)
+	}
+	evictedGrace := false
+	if len(k.bindings.names)+len(updates) > maxBindingNames {
+		k.bindings.Snapshot(now)
+		newNames := 0
+		for key := range updates {
+			if _, exists := k.bindings.names[key]; !exists {
+				newNames++
+			}
+		}
+		if needed := len(k.bindings.names) + newNames - maxBindingNames; needed > 0 {
+			evictedGrace = k.bindings.evictGraceOnly(now, needed, updates)
+			if !evictedGrace {
+				k.mu.Unlock()
+				return fmt.Errorf("DNS mapping capacity reached")
+			}
 		}
 	}
+	for _, update := range updates {
+		k.bindings.Replace(now, update.view, name, update.records)
+	}
 	// An in-flight transaction can still change which mappings are installed.
-	if !k.flushing && mappingsCover(k.published, k.bindings.Snapshot(now)) {
+	if !evictedGrace && !k.flushing && !k.publicationFailed && mappingsCover(k.published, k.bindings.Snapshot(now)) {
 		k.mu.Unlock()
 		return nil
 	}
@@ -285,6 +369,7 @@ func (k *KernelMappings) ApplyPolicy(f Classifier, static string) error {
 		return err
 	}
 	k.bindings, k.published, k.classify = next, snapshot, f
+	k.publicationFailed = false
 	return nil
 }
 
@@ -327,6 +412,8 @@ func (k *KernelMappings) flush() {
 		if err == nil {
 			k.published = snapshot
 		}
+		// Retry the whole publication, including any removed routes.
+		k.publicationFailed = err != nil
 		more := len(k.pending) != 0
 		k.flushing = more
 		k.mu.Unlock()
@@ -341,7 +428,9 @@ func (k *KernelMappings) flush() {
 }
 
 func mappingSet(v View) string {
-	if v.tunnelDirectFallback {
+	// Unlisted Direct addresses still need the Tunnel fallback so Discord
+	// media discovery can classify their packets.
+	if v.tunnel && v.Class == contract.Direct && v.Source == "" {
 		return ""
 	}
 	switch v.Class {

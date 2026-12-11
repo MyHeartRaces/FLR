@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -67,6 +68,98 @@ func TestProtectedAddressCanBeBoundWithZeroDNSLifetime(t *testing.T) {
 	}
 	if records, err := answerRecords(q, 5); err != nil || len(records) != 1 || records[0].TTL != 5*time.Second {
 		t.Fatalf("protected answer lost its short binding: %v %v", records, err)
+	}
+}
+
+func TestTunnelRequiredDNSKeepsRouteForCachedReconnect(t *testing.T) {
+	base, err := policy.Load("../policy/testdata/split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := policy.EmptyCustomRules()
+	const name = "protected.example.org."
+	rules.Rules = []policy.CustomRule{{Type: policy.RuleDomain, Value: "protected.example.org", Mode: policy.RuleVPN, Enabled: true}}
+	tunnel := base.WithCustom(rules).ForMode(policy.ModeTunnel)
+	ip := netip.MustParseAddr("198.51.100.21")
+	target := mappingTarget{IP: ip, Set: "required4"}
+	writer := NewKernelMappings()
+	writer.apply = func(string) error { return nil }
+	b := New(tunnel, StaticRoute{Channel: contract.AWG}, writer)
+	q := new(mdns.Msg).SetQuestion(name, mdns.TypeA)
+	answer := new(mdns.Msg).SetReply(q)
+	answer.Answer = []mdns.RR{rr(name + " 60 IN A " + ip.String())}
+	now := time.Now()
+	b.cache.Put(View{ID: string(contract.General), Generation: 1}, q, answer, now)
+	reply, err := b.ResolveClient(context.Background(), q, View{})
+	if err != nil || len(reply.Answer) != 1 || reply.Answer[0].Header().Ttl > 60 {
+		t.Fatalf("unexpected DNS reply: %v %v", reply, err)
+	}
+
+	reconnect := now.Add(2 * time.Minute)
+	if _, ok := writer.bindings.Snapshot(reconnect)[target]; !ok {
+		t.Fatal("VPN-required route disappeared before a reconnect using a cached DNS answer")
+	}
+	if _, ok := writer.bindings.reclassified(reconnect, ClassifierFor(tunnel)).Snapshot(reconnect)[target]; !ok {
+		t.Fatal("republishing the same policy discarded the route during its grace period")
+	}
+	for _, p := range []*policy.Policy{base.ForMode(policy.ModeTunnel), tunnel.ForMode(policy.ModeProxy)} {
+		if got := writer.bindings.reclassified(reconnect, ClassifierFor(p)).Snapshot(reconnect); len(got) != 0 {
+			t.Fatalf("expired DNS answer survived a change that removed its grace period: %v", got)
+		}
+	}
+	if _, ok := writer.bindings.Snapshot(now.Add(17 * time.Minute))[target]; ok {
+		t.Fatal("VPN-required route remained after the grace period expired")
+	}
+}
+
+func TestNewDNSAnswerCanReplaceGracePeriodBindingsAtCapacity(t *testing.T) {
+	writer := NewKernelMappings()
+	var batch string
+	writer.apply = func(req string) error { batch = req; return nil }
+	view := View{ID: "general", Class: contract.General, Source: "vpn-required", tunnel: true}
+	now := time.Now()
+	old := AddressTTL{IP: netip.MustParseAddr("198.51.100.21"), TTL: time.Minute}
+	oldest := AddressTTL{IP: netip.MustParseAddr("198.51.100.20"), TTL: time.Minute}
+	writer.bindings.Replace(now.Add(-3*time.Minute), view, "oldest.example.org.", []AddressTTL{oldest})
+	for i := 1; i < maxBindingNames; i++ {
+		writer.bindings.Replace(now.Add(-2*time.Minute), view, fmt.Sprintf("old-%d.example.org.", i), []AddressTTL{old})
+	}
+	writer.published = writer.bindings.Snapshot(now)
+	if err := writer.Replace(view, "old-1.example.org.", []AddressTTL{old}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(batch, "required4 { 198.51.100.20") {
+		t.Fatalf("refreshing an existing name evicted another route: %s", batch)
+	}
+	fresh := AddressTTL{IP: netip.MustParseAddr("198.51.100.22"), TTL: time.Minute}
+	if err := writer.Replace(view, "fresh.example.org.", []AddressTTL{fresh}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(batch, "required4 { 198.51.100.22") || !strings.Contains(batch, "required4 { 198.51.100.21") ||
+		strings.Contains(batch, "198.51.100.20") {
+		t.Fatalf("the kernel update did not replace only the oldest grace route: %s", batch)
+	}
+}
+
+func TestDNSMappingPublicationRetriesAfterAllRoutesExpire(t *testing.T) {
+	writer := NewKernelMappings()
+	rejected := errors.New("nft transaction rejected")
+	record := AddressTTL{IP: netip.MustParseAddr("198.51.100.20"), TTL: time.Minute}
+	required := View{ID: "general", Class: contract.General, Source: "vpn-required"}
+	writer.apply = func(string) error { return rejected }
+	if err := writer.Replace(required, "required.example.org.", []AddressTTL{record}); !errors.Is(err, rejected) {
+		t.Fatalf("wanted rejection, got %v", err)
+	}
+	writer.bindings.Snapshot(time.Now().Add(2 * time.Minute))
+
+	var batch string
+	writer.apply = func(req string) error { batch = req; return nil }
+	unlisted := View{ID: "direct", Class: contract.Direct, tunnel: true}
+	if err := writer.Replace(unlisted, "unlisted.example.org.", []AddressTTL{record}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(batch, "flush set inet flr required4") || strings.Contains(batch, "add element") {
+		t.Fatalf("failed publication was not retried with the empty routing snapshot: %s", batch)
 	}
 }
 
