@@ -18,9 +18,11 @@ type connectionSample struct {
 	probe   diagnostic.AttemptProbe
 }
 
-func (m *Manager) connectionProbes(ctx context.Context, now time.Time) (native, slot connectionSample) {
+func (m *Manager) connectionProbes(ctx context.Context, now time.Time, probePinnedAWG bool) (native, slot connectionSample) {
 	s := m.connectionState()
-	monitorNative := s.native != nil && (s.active != nil || s.slot != nil)
+	// A pinned peer can remain loaded after FLR has withdrawn both routes.
+	// Keep measuring it so startup backoff does not delay clean recovery.
+	monitorNative := s.native != nil && (probePinnedAWG || s.active != nil || s.slot != nil)
 	if ctx.Err() != nil {
 		if monitorNative {
 			native = unmeasuredSample(ctx)

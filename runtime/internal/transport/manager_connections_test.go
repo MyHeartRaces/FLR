@@ -47,6 +47,20 @@ func (a *fakeAWG) Probe(_ context.Context) health.Result {
 	return health.Result{Measured: true}
 }
 func (a *fakeAWG) Present() bool { return a.active != "" }
+
+type disappearingAWG struct {
+	fakeAWG
+	disappearAfterProbe bool
+}
+
+func (a *disappearingAWG) Probe(ctx context.Context) health.Result {
+	result := a.fakeAWG.Probe(ctx)
+	if a.disappearAfterProbe {
+		a.active = ""
+	}
+	return result
+}
+
 func managedConnection(t *testing.T, family, id string, octet int) connection.Connection {
 	t.Helper()
 	raw := fmt.Sprintf("hy2://public-test@192.0.2.%d:443?obfs=salamander&obfs-password=public-obfs", octet)
@@ -106,6 +120,74 @@ func TestConnectionPinnedAndTransportFailuresHaveNoHiddenFallback(t *testing.T) 
 		}
 	}
 }
+func TestPinnedAWGContinuesProbingLoadedPeerDuringRecovery(t *testing.T) {
+	t.Run("same interface remains loaded", func(t *testing.T) { testPinnedAWGRecovery(t, false) })
+	t.Run("interface disappears after last probe", func(t *testing.T) { testPinnedAWGRecovery(t, true) })
+}
+
+func testPinnedAWGRecovery(t *testing.T, disappear bool) {
+	t.Helper()
+	a := managedConnection(t, "awg", "a", 10)
+	h := managedConnection(t, "hy2", "h", 20)
+	r := &connection.Registry{Version: 2, Connections: []connection.Connection{a, h}}
+	order := connection.DefaultOrder(r)
+	selection := connection.Selection{Mode: "connection", ID: a.ID}
+	backend := &fakeBackend{}
+	native := &disappearingAWG{fakeAWG: fakeAWG{good: map[string]bool{a.ID: true}}}
+	m := New(backend, nil, nil)
+	m.SetAWGBackend(native)
+	now := time.Unix(1000, 0)
+	step := func() Snapshot {
+		s := m.StepConnections(context.Background(), now, r, selection, order, 1)
+		now = now.Add(health.Interval)
+		return s
+	}
+	if s := step(); s.Selection.General != contract.AWG {
+		t.Fatal("fixture did not start on AWG")
+	}
+	key := connectionKey(a)
+	// Reproduce a still-loaded interface with previously accumulated backoff.
+	for i := 0; i < 4; i++ {
+		m.cool(key, now.Add(-10*time.Minute))
+	}
+	native.good[a.ID] = false
+	for i := 0; i < 3; i++ {
+		step()
+	}
+	if s := m.Snapshot(); s.Selection.General != contract.Down || !native.Present() {
+		t.Fatalf("fixture did not leave the failed AWG interface loaded: %+v", s)
+	}
+	if !m.retries[key].after.After(now.Add(time.Minute)) {
+		t.Fatal("fixture did not reproduce a backoff longer than the recovery window")
+	}
+
+	native.good[a.ID] = true
+	for i := 0; i <= 12; i++ {
+		at := now
+		native.disappearAfterProbe = disappear && i == 12
+		s := step()
+		if !s.AWG.LastCheck.Equal(at) {
+			t.Fatalf("recovery sample %d was skipped while the same AWG peer remained loaded", i+1)
+		}
+		if i < 12 && s.Selection.General != contract.Down {
+			t.Fatalf("restored AWG before the clean recovery window at sample %d", i+1)
+		}
+	}
+	s := m.Snapshot()
+	if disappear {
+		if s.Selection.General != contract.Down || len(native.switches) != 1 || !m.retries[key].after.After(now) {
+			t.Fatalf("missing AWG interface bypassed setup backoff: route=%v switches=%v retry=%+v", s.Selection, native.switches, m.retries[key])
+		}
+		return
+	}
+	if s.ActiveConnection == nil || s.ActiveConnection.ID != a.ID || s.Selection.General != contract.AWG || s.Selection.Games != contract.AWG {
+		t.Fatalf("AWG did not recover after the full clean window: %+v", s)
+	}
+	if len(native.switches) != 1 || len(backend.starts) != 0 || !m.retries[key].after.IsZero() {
+		t.Fatalf("recovery reapplied the interface, used a fallback, or retained backoff: switches=%v starts=%v retry=%+v", native.switches, backend.starts, m.retries[key])
+	}
+}
+
 func TestManualAWGHandoffPreservesHealthyHysteriaUntilQualified(t *testing.T) {
 	a := managedConnection(t, "awg", "a", 10)
 	h := managedConnection(t, "hy2", "h", 20)

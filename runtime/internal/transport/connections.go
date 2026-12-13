@@ -431,7 +431,7 @@ func (m *Manager) stepConnections(ctx context.Context, now time.Time, registry *
 	previousOwner := connectionIdentity(s.active)
 	m.roamBeforeProbe(ctx, now, available, generation, changed)
 	pendingAnchor := m.probeStableEgress(ctx, s.active)
-	nativeSample, slotSample := m.connectionProbes(ctx, now)
+	nativeSample, slotSample := m.connectionProbes(ctx, now, manualAWG)
 	anchorSample := collectAnchorSample(ctx, pendingAnchor)
 	if !m.freshGeneration(generation) {
 		return m.state
@@ -605,7 +605,13 @@ func (m *Manager) stepConnections(ctx context.Context, now time.Time, registry *
 			break
 		}
 		key := connectionKey(c)
-		if now.Before(m.retries[key].after) {
+		// Qualified recovery can bypass retry backoff only by reusing the
+		// sampled native peer. Recheck presence before bypassing setup backoff.
+		reusePinnedAWG := manualAWG && nativeSample.valid && nativeSample.present &&
+			nativeSample.result.Measured && nativeSample.result.NotMeasured == "" &&
+			nativeSample.result.TCP && nativeSample.result.UDP && s.health[key].Up &&
+			s.native != nil && connectionKey(*s.native) == key && s.awg != nil && s.awg.Present()
+		if now.Before(m.retries[key].after) && !reusePinnedAWG {
 			continue
 		}
 		previous := s.cursor
@@ -617,7 +623,7 @@ func (m *Manager) stepConnections(ctx context.Context, now time.Time, registry *
 				m.state.Reason = "native AWG unavailable"
 				continue
 			}
-			if s.native == nil || connectionKey(*s.native) != key || !s.awg.Present() {
+			if !reusePinnedAWG && (s.native == nil || connectionKey(*s.native) != key || !s.awg.Present()) {
 				start := time.Now()
 				err := m.cleanupChannel(contract.AWG, "native_replacement")
 				attempt.Retirement = operationStage(start, err)
@@ -687,7 +693,9 @@ func (m *Manager) stepConnections(ctx context.Context, now time.Time, registry *
 				break
 			}
 			if state.Healthy() {
-				m.selectConnection(c, state, generation, attempt)
+				if m.selectConnection(c, state, generation, attempt) && reusePinnedAWG {
+					delete(m.retries, key)
+				}
 				s.cursor = ""
 				return m.state
 			}
